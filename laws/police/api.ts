@@ -1,0 +1,73 @@
+export interface PoliceRuleMatch {
+  readonly ruleId: string;
+  readonly severity: 'low' | 'medium' | 'high';
+  readonly evidenceSummary: string;
+}
+
+export interface PoliceMessageInput {
+  readonly guildId: string;
+  readonly channelId: string;
+  readonly messageId: string;
+  readonly authorId: string;
+  readonly content: string;
+  readonly nowMs: number;
+}
+
+export interface PoliceCase {
+  readonly caseId: string;
+  readonly guildId: string;
+  readonly ruleId: string;
+  readonly targetUserId: string;
+  readonly channelId: string | null;
+  readonly messageId: string | null;
+  readonly status: 'awaiting_defense' | 'adjudicating' | 'sanctioned' | 'acquitted' | 'revoked';
+  readonly severity: 'low' | 'medium' | 'high';
+  readonly evidenceSummary: string;
+  readonly defenseText: string | null;
+  readonly verdictReason?: string;
+}
+
+export interface PoliceSanction {
+  readonly sanctionId: string;
+  readonly guildId: string;
+  readonly caseId: string;
+  readonly targetUserId: string;
+  readonly kind: 'timeout' | 'role';
+  readonly roleId: string | null;
+  readonly reason: string;
+  readonly expiresAtMs: number;
+  readonly status: 'active' | 'expired' | 'revoked' | 'failed';
+}
+
+export interface PoliceRuleStat {
+  readonly ruleId: string;
+  readonly status: string;
+  readonly count: number;
+}
+
+export interface PoliceLawApi {
+  evaluateMessage(input: PoliceMessageInput): PoliceRuleMatch | null;
+  fileCase(input: {
+    readonly guildId: string;
+    readonly ruleId: string;
+    readonly targetUserId: string;
+    readonly channelId?: string | null;
+    readonly messageId?: string | null;
+    readonly severity: 'low' | 'medium' | 'high';
+    readonly evidenceSummary: string;
+  }): Promise<PoliceCase>;
+  submitPrivateDefense(caseId: string, userId: string, defenseText: string): Promise<PoliceCase | null>;
+  applySanction(input: {
+    readonly guildId: string;
+    readonly caseId: string;
+    readonly targetUserId: string;
+    readonly kind: 'timeout' | 'role';
+    readonly roleId?: string | null;
+    readonly durationMs: number;
+    readonly reason: string;
+  }): Promise<PoliceSanction>;
+  revokeSanction(sanctionId: string, reason?: string): Promise<boolean>;
+  expireDueSanctions(): Promise<number>;
+  restoreSanctionsOnJoin(guildId: string, userId: string): Promise<number>;
+  getCaseStats(guildId: string): PoliceRuleStat[];
+}

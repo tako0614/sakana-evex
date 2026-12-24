@@ -1,0 +1,93 @@
+import type { LawExecutionContext, LawModule } from '../../../constitution/types.js';
+import type { CloudflarePhysicsBridge } from '../../../host/physics/cloudflare.js';
+import type { WebPortalSyncApi } from './api.js';
+
+export function createWebPortalLaw(): LawModule<WebPortalSyncApi> {
+  let bridgeRef: CloudflarePhysicsBridge | null = null;
+
+  const basePublicUrl = (): string | null => {
+    const raw = (process.env.GOVERNANCE_LAW_PUBLIC_URL ?? process.env.GOVERNANCE_LAW_SITE_URL ?? bridgeRef?.baseUrl ?? '')
+      .trim()
+      .replace(/\/$/, '');
+    return raw || null;
+  };
+
+  const api: WebPortalSyncApi = {
+    isConfigured: () => Boolean(bridgeRef?.isConfigured()),
+    proposalUrl: (guildId, proposalId) => {
+      const base = basePublicUrl();
+      return base ? `${base}/${encodeURIComponent(guildId)}/changes/${encodeURIComponent(proposalId)}` : null;
+    },
+    contextUrl: (guildId) => {
+      const base = basePublicUrl();
+      return base ? `${base}/${encodeURIComponent(guildId)}/context` : null;
+    },
+    chronicleUrl: (guildId) => {
+      const base = basePublicUrl();
+      return base ? `${base}/${encodeURIComponent(guildId)}/chronicle` : null;
+    },
+    auditUrl: (guildId) => {
+      const base = basePublicUrl();
+      return base ? `${base}/${encodeURIComponent(guildId)}/audit` : null;
+    },
+    rulesUrl: (guildId) => {
+      const base = basePublicUrl();
+      return base ? `${base}/${encodeURIComponent(guildId)}` : null;
+    },
+    codeUrl: (guildId, relPath) => {
+      const base = basePublicUrl();
+      if (!base) return null;
+      const suffix = relPath ? `/blob/${relPath.replace(/^\/+/, '')}` : '';
+      return `${base}/${encodeURIComponent(guildId)}${suffix}`;
+    },
+    async syncProposal(payload) {
+      if (!bridgeRef?.isConfigured()) return false;
+      return (await bridgeRef.pushJson('/api/polity/proposal', payload)).ok;
+    },
+    async syncProposalCitizenEvals(payload) {
+      if (!bridgeRef?.isConfigured()) return false;
+      const entries = payload.entries ?? [];
+      if (entries.length === 0) return true;
+      let allOk = true;
+      for (let i = 0; i < entries.length; i += 100) {
+        const res = await bridgeRef.pushJson('/api/polity/proposal-evals', {
+          guildId: payload.guildId,
+          proposalId: payload.proposalId,
+          entries: entries.slice(i, i + 100),
+        });
+        if (!res.ok) allOk = false;
+      }
+      return allOk;
+    },
+    async syncChronicle(payload) {
+      if (!bridgeRef?.isConfigured()) return false;
+      return (await bridgeRef.pushJson('/api/polity/chronicle', payload)).ok;
+    },
+    async syncAuditBlock(payload) {
+      if (!bridgeRef?.isConfigured()) return false;
+      return (await bridgeRef.pushJson('/api/polity/audit', payload)).ok;
+    },
+    async syncCitizenContext(payload) {
+      if (!bridgeRef?.isConfigured()) return false;
+      return (await bridgeRef.pushJson('/api/polity/context', payload)).ok;
+    },
+    async syncExecutiveRun(payload) {
+      if (!bridgeRef?.isConfigured()) return false;
+      return (await bridgeRef.pushJson('/api/polity/executive-run', payload)).ok;
+    },
+  };
+
+  return {
+    manifest: {
+      domain: 'society/web-portal',
+      title: '公開Web同期法',
+      version: '3.1.0',
+      summary: 'sakana.takos.jp への現行コード・改正差分・国会記録・白書・監査の同期を提供。',
+      capabilities: ['db.polity.read', 'web.sync'],
+    },
+    api,
+    onReconcile(ctx: LawExecutionContext) {
+      bridgeRef = (ctx.host.cloudflare as CloudflarePhysicsBridge | null | undefined) ?? null;
+    },
+  };
+}
