@@ -1,6 +1,6 @@
-import type { Session } from '../../wiki/types.ts';
+import type { Session } from '../auth.ts';
 import { esc, formatJst } from '../security.ts';
-import { scorePill, type CitizenEvalRow } from './shared.ts';
+import { approvalPill, type CitizenEvalRow } from './shared.ts';
 
 /**
  * Tab 3 View (`worker/src/polity/views/context.ts`):
@@ -14,6 +14,8 @@ export function renderContextView(input: {
   readonly charterMaxChars?: number;
   readonly myEvals: readonly CitizenEvalRow[];
   readonly saved: boolean;
+  readonly deleted?: boolean;
+  readonly autoTriggered?: boolean;
   readonly returnTo: string;
 }): string {
   const base = `/${esc(input.guildId)}`;
@@ -32,11 +34,11 @@ export function renderContextView(input: {
         <div class="surface login-preview">
           <div class="empty-title">メンバー全員に、同じ ${formattedLimit} 文字の枠があります</div>
           <ul class="preview-points">
-            <li><strong>全員等しい発言枠</strong>発言の多い人も静かな人も、等しく最大 ${formattedLimit} 文字で自分の考えを伝えられます。</li>
-            <li><strong>未記入は「賛成」とみなされません</strong>書かれていない余白は常に未知のまま扱われ、勝手に補完されることはありません。</li>
-            <li><strong>いつでも編集・削除できます</strong>書いた内容はいつでも書き換えたり、空に戻したりできます。本人の操作が常に最優先です。</li>
+            <li><strong>今のアクティブメンバー限定</strong>直近 30 日に活動している在籍メンバー（または直近 90 日に手動保存したメンバー）だけが民意・採決の対象になり、休眠・脱退アカウントは自動で棄権になります。</li>
+            <li><strong>公開発言から自動更新（重み 0.5）</strong>普段の公開発言から自動で枠が作られ、必要なときにいつでも自分の言葉へ書き換えられます。</li>
+            <li><strong>手動保存は最優先（重み 1.0）・賛成率 0%〜100% 採決</strong>自分で書いた枠はフル重みで反映され、各改正案は関係ある市民の賛成率が 50% を超えた場合のみ可決されます（無関係は棄権）。空にすれば即・棄権＆自動更新オフにできます。</li>
           </ul>
-          <a class="btn" href="${esc(loginUrl)}">Discord でログインして書く</a>
+          <a class="btn" href="${esc(loginUrl)}">Discord でログインして確認・編集する</a>
         </div>
       </div>
     `;
@@ -45,6 +47,16 @@ export function renderContextView(input: {
   const maxChars = liveMaxChars;
   const humanText = input.row?.human_text ?? '';
   const autoDraft = input.row?.auto_draft ?? '';
+  const isHumanLocked = humanText.trim().length > 0;
+  const isAutoActive = !isHumanLocked && autoDraft.trim().length > 0;
+  const editorValue = isHumanLocked ? humanText : autoDraft;
+  const statusBadgeHtml = isHumanLocked
+    ? '<span class="pill pill-ok ml-xs">本人編集済み（自動更新なし）</span>'
+    : isAutoActive
+      ? '<span class="pill pill-accent ml-xs">公開発言から自動生成（稼働中）</span>'
+      : input.autoTriggered
+        ? '<span class="pill pill-accent ml-xs">自動更新を待機中</span>'
+        : '<span class="pill ml-xs">未登録・棄権</span>';
 
   const evalsHtml =
     input.myEvals.length > 0
@@ -54,7 +66,7 @@ export function renderContextView(input: {
             ${input.myEvals
               .map(
                 (e) => `<a class="list-row" href="${base}/changes/${esc(e.proposal_id)}">
-                  <div class="prop-top"><span class="prop-title">${esc(e.proposal_title || e.proposal_id)}</span>${scorePill(e.score)}</div>
+                  <div class="prop-top"><span class="prop-title">${esc(e.proposal_title || e.proposal_id)}</span>${approvalPill(e.score)}</div>
                   <div class="prop-summary">${esc(e.reason)}</div>
                 </a>`,
               )
@@ -67,18 +79,27 @@ export function renderContextView(input: {
     <div class="wrap-writing">
       <div class="page-header">
         <h1>自分の枠</h1>
-        <p class="page-lead">ここに書いた内容は、今後の法コード改正の方向性と評価に直接使われます。本人の編集・削除が常に最優先されます。</p>
+        <p class="page-lead">アクティブメンバーの枠から各改正案の賛成率（0%〜100%・無関係は棄権、50%超で可決）が算出されます。自動更新枠は重み 0.5、手動保存枠は重み 1.0 として扱われ、いつでも切り替えられます。</p>
       </div>
 
-      ${input.saved ? '<div class="notice ok">保存しました。署名付きで本体へ反映されます。</div>' : ''}
+      ${input.autoTriggered ? '<div class="notice ok">自動更新を優先に設定し、公開発言からの最新化をリクエストしました。まもなく反映されます。</div>' : ''}
+      ${input.saved ? '<div class="notice ok">手動保存しました。必要になったらいつでも「自動で更新する」で自動更新優先に戻せます。</div>' : ''}
+      ${input.deleted ? '<div class="notice ok">枠を空にして自動更新を停止（棄権）しました。いつでも「自動で更新する」または「手動で保存する」で再開できます。</div>' : ''}
+      ${
+        isAutoActive
+          ? '<div class="notice">現在は<strong>自動更新モード（優先）</strong>で稼働中です。公開発言に合わせて自動更新されます。今すぐ最新化したいときは「自動で更新する」、自分で書き換えたいときは内容を変えて「手動で保存する」を押してください。</div>'
+          : isHumanLocked
+            ? '<div class="notice">現在は<strong>手動保存</strong>の内容が優先されています。「自動で更新する」を押すと、いつでも公開発言からの自動更新優先へ戻せます。</div>'
+            : ''
+      }
 
-      <form method="POST" action="${base}/context" class="surface editor-card">
+      <form method="POST" action="${base}/context" class="surface editor-card" id="citizen-context-form" data-updated-at="${Number(input.row?.updated_at_ms ?? 0)}">
         <div class="editor-top">
-          <div><strong>${esc(input.session.name)}</strong><span class="faint ml-xs">最終更新 ${formatJst(input.row?.updated_at_ms)}</span></div>
-          <span id="citizen-context-counter" class="muted mono">${humanText.length} / ${maxChars}</span>
+          <div><strong>${esc(input.session.name)}</strong>${statusBadgeHtml}<span class="faint ml-xs">最終更新 ${formatJst(input.row?.updated_at_ms)}</span></div>
+          <span id="citizen-context-counter" class="muted mono">${editorValue.length} / ${maxChars}</span>
         </div>
 
-        <progress id="citizen-context-progress" class="char-progress" max="${maxChars}" value="${humanText.length}"></progress>
+        <progress id="citizen-context-progress" class="char-progress" max="${maxChars}" value="${editorValue.length}"></progress>
 
         <textarea
           id="citizen-context-input"
@@ -87,7 +108,7 @@ export function renderContextView(input: {
           rows="11"
           maxlength="${maxChars}"
           placeholder="このサーバーに望む雰囲気、大事にしたい自由、避けてほしい振る舞いや欲しい仕組みを自由に書いてください。"
-        >${esc(humanText)}</textarea>
+        >${esc(editorValue)}</textarea>
 
         <div class="prompt-strip">
           <span class="prompt-label">書くヒント:</span>
@@ -97,17 +118,18 @@ export function renderContextView(input: {
         </div>
 
         <div class="editor-foot">
-          <button type="submit" name="action" value="save" class="btn">保存する</button>
-          <button type="submit" name="action" value="delete" class="btn btn-ghost">枠を空に戻す</button>
+          <button type="submit" name="action" value="auto" class="btn">自動で更新する</button>
+          <button type="submit" name="action" value="save" class="btn btn-secondary">手動で保存する</button>
+          <button type="submit" name="action" value="delete" class="btn btn-ghost">空にして停止（棄権）</button>
         </div>
       </form>
 
       ${
-        autoDraft
+        isHumanLocked && autoDraft
           ? `<details class="surface fold-card mt-md">
-              <summary>直近の公開発言から作られた参考下書きを見る</summary>
+              <summary>以前の自動生成テキストを参照する</summary>
               <div class="fold-body">
-                <p class="muted">あくまで参考用の下書きです。下のボタンでエディタへ取り込んで保存しない限り、投票・評価には反映されません。</p>
+                <p class="muted">現在は本人編集版が優先されています。必要ならエディタへコピーできます。</p>
                 <pre id="auto-draft-raw" class="md-code mt-sm">${esc(autoDraft)}</pre>
                 <button type="button" id="adopt-auto-draft" class="btn btn-secondary btn-sm mt-sm">エディタへ取り込む</button>
               </div>

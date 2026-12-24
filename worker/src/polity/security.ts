@@ -1,5 +1,4 @@
-import { readCookie, verifySession } from '../wiki/auth.ts';
-import type { Session } from '../wiki/types.ts';
+import { readCookie, resolveSessionSecret, verifySession, type Session } from './auth.ts';
 
 export type { Session };
 
@@ -86,7 +85,7 @@ export function isHostApiAuthorized(request: Request, env: PolityEnv): boolean {
   return Boolean(env.GOVERNANCE_LAW_API_TOKEN) && secretEquals(token, env.GOVERNANCE_LAW_API_TOKEN ?? '');
 }
 
-/** Strict public code scope allowlist: ONLY `constitution/**`, `laws/**`, and `worker/src/polity/**`. NEVER `host/**`, `src/**`, or config/secrets. */
+/** Strict public code scope allowlist: ONLY `constitution/**`, `laws/**`, and `worker/src/polity/**`. NEVER `host/**` or config/secrets. */
 export function normalizeAllowedCodePath(raw: string): string | null {
   const cleaned = String(raw ?? '').trim().replace(/^\/+/, '').replace(/\\/g, '/');
   if (!cleaned || cleaned.includes('\0') || cleaned.includes('..') || cleaned.includes('//')) return null;
@@ -97,7 +96,7 @@ export function normalizeAllowedCodePath(raw: string): string | null {
   ) {
     return null;
   }
-  if (!/^[a-zA-Z0-9._/-]+\.(?:ts|js|mjs|md)$/.test(cleaned)) return null;
+  if (!/^[a-zA-Z0-9._/-]+\.(?:tsx?|js|mjs|md)$/.test(cleaned)) return null;
   return cleaned;
 }
 
@@ -156,7 +155,7 @@ export async function signWebAction(payload: WebActionInput, signingKey: string)
 }
 
 export async function getAuthenticatedSession(request: Request, env: PolityEnv, guildId: string): Promise<Session | null> {
-  const secret = env.SESSION_SECRET || env.MEMORY_SESSION_SECRET || env.POLITY_SIGNING_KEY;
+  const secret = resolveSessionSecret(env);
   if (!secret || !guildId) return null;
   const cookie = readCookie(request, `sk_session_${guildId}`);
   if (!cookie) return null;
@@ -204,10 +203,19 @@ export function renderSafeMarkdownWithToc(md: string): {
   let headingSeq = 0;
 
   const formatInline = (text: string): string => {
-    let s = esc(text);
-    s = s.replace(/`([^`]+)`/g, '<code>$1</code>');
+    const codeSpans: string[] = [];
+    let s = esc(String(text ?? '').replaceAll('\u0000', ''));
+    s = s.replace(/`([^`]+)`/g, (_m, code) => {
+      const idx = codeSpans.push(`<code>${code}</code>`) - 1;
+      return `\u0000CODE${idx}\u0000`;
+    });
+    // Reject protocol-relative `//evil.example` URLs: only allow `https://` or single-slash relative `/...`.
+    s = s.replace(
+      /\[([^\]]+)\]\(((?:https:\/\/|\/(?!\/))[^)\s"<>]+)\)/g,
+      '<a href="$2" rel="noopener noreferrer">$1</a>',
+    );
     s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
-    s = s.replace(/\[([^\]]+)\]\(((?:https:\/\/|\/)[^)\s]+)\)/g, '<a href="$2" rel="noopener noreferrer">$1</a>');
+    s = s.replace(/\u0000CODE(\d+)\u0000/g, (_m, i) => codeSpans[Number(i)] ?? '');
     return s;
   };
 

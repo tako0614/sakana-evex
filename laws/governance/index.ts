@@ -1,19 +1,32 @@
-import { MessageFlags, SlashCommandBuilder, type ChatInputCommandInteraction } from 'discord.js';
+import { ActionRowBuilder, ButtonBuilder, ButtonStyle, EmbedBuilder, MessageFlags, SlashCommandBuilder, type ChatInputCommandInteraction } from 'discord.js';
+import { POLITY_CONFIG } from '../../config.js';
 import { INITIAL_CONSTITUTION } from '../../constitution/charter.js';
+import { OPEN_PROPOSAL_STATUSES_LIST } from '../../constitution/proposal-state.js';
 import type { LawExecutionContext, LawModule, RuntimeEvent } from '../../constitution/types.js';
 import type { PolityStorage } from '../../host/physics/storage.js';
 import type { SignedHumanAction } from '../../host/physics/types.js';
+import type { DemocracyLawApi } from '../democracy/api.js';
+import { BANNED_WORDS, FLOOD_EXEMPT_CHANNEL_IDS, POLICE_THRESHOLDS } from '../police/rules.js';
+import type { WebPortalSyncApi } from '../society/web-portal/api.js';
 import type { GovernanceCycleRecord, GovernanceLawApi } from './api.js';
 import { advanceAllOpenProposals, advanceSingleProposal, observerRoleIdFor } from './brake.js';
 import { compileGovernanceChronicle, listChronicleDocs } from './chronicle.js';
 import {
   drainPendingAmendmentPlans,
   executeAmendmentPlan,
+  isGovernanceLoopBusy,
   proposeEditsDirectly,
   readPendingAmendmentPlans,
   runPeriodicGovernanceCycle,
 } from './cycle.js';
 import { recordCycleObserverVetoVote, rowToCycleRun } from './veto.js';
+
+const rulesCommand = new SlashCommandBuilder()
+  .setName('rules')
+  .setDescription('現在有効なサーバールール（警察条件・禁止語・進行中の改正・民意枠）をわかりやすく表示します')
+  .addBooleanOption((o) =>
+    o.setName('public').setDescription('true にするとチャンネル全体に表示します（既定はあなただけに表示）').setRequired(false),
+  );
 
 const governCommand = new SlashCommandBuilder()
   .setName('govern')
@@ -26,12 +39,14 @@ const governCommand = new SlashCommandBuilder()
   )
   .addSubcommand((sc) => sc.setName('status').setDescription('次回定期統治までの状態と直近の実行履歴を表示します'));
 
-function primaryGuildId(): string | null {
+function configuredPrimaryGuildId(fallbackGuildId?: string | null): string | null {
   const g =
     process.env.POLITY_PRIMARY_GUILD_ID ??
     process.env.ALLOWED_GUILD_IDS?.split(',')[0]?.trim() ??
     process.env.ALLOWED_GUILDS?.split(',')[0]?.trim() ??
-    '';
+    process.env.DISCORD_GUILD_ID ??
+    fallbackGuildId ??
+    POLITY_CONFIG.discord.primaryGuildId;
   return g.trim() || null;
 }
 
@@ -44,6 +59,8 @@ function primaryGuildId(): string | null {
  */
 export function createGovernanceLaw(): LawModule<GovernanceLawApi> {
   let ctxRef: LawExecutionContext | null = null;
+  let readyGuildId: string | null = null;
+  const primaryGuildId = (): string | null => configuredPrimaryGuildId(readyGuildId);
 
   const getStorage = (): PolityStorage => {
     const s = ctxRef?.host.storage as PolityStorage | null | undefined;
@@ -64,8 +81,18 @@ export function createGovernanceLaw(): LawModule<GovernanceLawApi> {
     async runGovernanceCycle(guildId, options = {}) {
       if (!ctxRef) throw new Error('Governance not initialized');
       const now = ctxRef.now();
-      writeLastCycleMs(guildId, now);
-      return await runPeriodicGovernanceCycle(ctxRef, getStorage(), guildId, options);
+      const wasBusy = isGovernanceLoopBusy();
+      const rec = await runPeriodicGovernanceCycle(ctxRef, getStorage(), guildId, options);
+      if (!wasBusy) {
+        if (rec.status === 'failed') {
+          // Retry failed cycles after 15 minutes instead of burning the full 6-hour interval!
+          const retryBackdate = now - Math.max(0, INITIAL_CONSTITUTION.governanceCycleIntervalMs - 15 * 60_000);
+          writeLastCycleMs(guildId, retryBackdate);
+        } else {
+          writeLastCycleMs(guildId, now);
+        }
+      }
+      return rec;
     },
 
     async proposePatchFromEdits(input) {
@@ -145,10 +172,80 @@ export function createGovernanceLaw(): LawModule<GovernanceLawApi> {
         { id: 'proposal-windows', intervalMs: 60_000, timeoutMs: 60_000 },
         { id: 'periodic-cycle', intervalMs: 60_000, timeoutMs: 900_000 },
       ],
-      eventTimeoutMs: 15_000,
+      eventTimeoutMs: 90_000,
     },
     api,
     commands: [
+      {
+        name: 'rules',
+        dataJson: rulesCommand.toJSON() as unknown as Record<string, unknown>,
+        async execute(rawInteraction, ctx) {
+          ctxRef = ctx;
+          const interaction = rawInteraction as ChatInputCommandInteraction;
+          if (!interaction.guildId) {
+            await interaction.reply({ content: 'サーバー内で実行してください。', flags: MessageFlags.Ephemeral });
+            return;
+          }
+          const isPublic = interaction.options.getBoolean('public') === true;
+          const storage = getStorage();
+          const portal = ctx.services.get<WebPortalSyncApi>('society/web-portal');
+          const democracy = ctx.services.get<DemocracyLawApi>('democracy');
+          const openPlaceholders = OPEN_PROPOSAL_STATUSES_LIST.map(() => '?').join(',');
+          const openProps = storage.polityDb
+            .prepare(
+              `SELECT proposal_id, title, status FROM proposals WHERE guild_id = ? AND LOWER(status) IN (${openPlaceholders}) ORDER BY created_at_ms DESC LIMIT 5`,
+            )
+            .all(interaction.guildId, ...OPEN_PROPOSAL_STATUSES_LIST) as Array<{ proposal_id: string; title: string; status: string }>;
+          const activeCitizenCount = democracy ? democracy.listActiveContexts(interaction.guildId, 2000).length : 0;
+
+          const policeLines = [
+            `- 禁止ワード: ${BANNED_WORDS.length > 0 ? `${BANNED_WORDS.length}件設定中` : 'なし（初期状態）'}`,
+            `- 短時間連投: ${POLICE_THRESHOLDS.shortBurstWindowMs / 1000}秒に ${POLICE_THRESHOLDS.shortBurstCount} 件以上`,
+            `- 同一文連投: ${POLICE_THRESHOLDS.duplicateWindowMs / 1000}秒に ${POLICE_THRESHOLDS.duplicateCount} 回以上`,
+            `- 全体メンション連投: ${POLICE_THRESHOLDS.shortBurstWindowMs / 1000}秒に ${POLICE_THRESHOLDS.massMentionCount} 件以上`,
+            ...(FLOOD_EXEMPT_CHANNEL_IDS.length > 0
+              ? [`- 連投制限免除チャンネル: ${FLOOD_EXEMPT_CHANNEL_IDS.map((id) => `<#${id}>`).join(' ')}`]
+              : []),
+            `- 検知時の弁明: 非公開 DM 返信 または \`/appeal submit\`（無罪なら暫定制限を即時解除）`,
+          ];
+          const democracyLines = [
+            `- 現在のアクティブ有権者: **${activeCitizenCount} 名**（直近30日の発言者 / 90日以内の手動枠）`,
+            `- 採決ルール: 関係ある市民の加重賛成率 **0%〜100%**（**50%超** で可決・無関係は棄権）`,
+            `- 枠の確認・編集: \`/mycontext view\` / \`/mycontext edit\` / \`/mycontext auto\``,
+          ];
+          const proposalLines =
+            openProps.length > 0
+              ? openProps.map((p) => `- **${p.title}** (\`${p.status}\`)`)
+              : ['- 現在進行中の改正案はありません'];
+
+          const embed = new EmbedBuilder()
+            .setColor('#111827')
+            .setTitle('📜 現在のサーバールール・統治概要')
+            .setDescription('すべてのルールは検証可能なコードとして稼働しています。詳しくは Vex に聞くか Web から確認できます。')
+            .addFields(
+              { name: '🛡️ リアルタイム警察の自動条件', value: policeLines.join('\n') },
+              { name: '🗳️ コンテキスト民主主義', value: democracyLines.join('\n') },
+              { name: `⚖️ 進行中の改正案 (${openProps.length}件)`, value: proposalLines.join('\n') },
+            );
+
+          const rulesUrl = portal?.rulesUrl(interaction.guildId);
+          const components = rulesUrl
+            ? [
+                new ActionRowBuilder<ButtonBuilder>().addComponents(
+                  new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('稼働コード・憲法').setURL(rulesUrl),
+                  new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('改正案・投票').setURL(`${rulesUrl}/changes`),
+                  new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('自分の枠を編集').setURL(`${rulesUrl}/context`),
+                ),
+              ]
+            : undefined;
+
+          await interaction.reply({
+            embeds: [embed],
+            ...(components ? { components } : {}),
+            ...(isPublic ? {} : { flags: MessageFlags.Ephemeral }),
+          });
+        },
+      },
       {
         name: 'govern',
         dataJson: governCommand.toJSON() as unknown as Record<string, unknown>,
@@ -162,6 +259,8 @@ export function createGovernanceLaw(): LawModule<GovernanceLawApi> {
             const lastMs = readLastCycleMs(interaction.guildId);
             const intervalHours = Number((INITIAL_CONSTITUTION.governanceCycleIntervalMs / 3_600_000).toFixed(1));
             const runs = api.listCycleRuns(interaction.guildId, 5);
+            const portal = ctx.services.get<WebPortalSyncApi>('society/web-portal');
+            const rulesUrl = portal?.rulesUrl(interaction.guildId);
             const lines = [
               `**定期統治ステータス**（周期: ${intervalHours}時間ごと / 前回: ${lastMs > 0 ? new Date(lastMs).toISOString() : '未実行'}）`,
               `直近のサイクル (${runs.length}件):`,
@@ -169,7 +268,15 @@ export function createGovernanceLaw(): LawModule<GovernanceLawApi> {
                 ? runs.map((r) => `- \`${r.runId}\` (${r.status}, 措置${r.actions.length}件, 拒否権 +${r.vetoTally.approve}/-${r.vetoTally.reject}): ${r.summary.slice(0, 90)}`)
                 : ['- まだ実行記録はありません']),
             ];
-            await interaction.reply({ content: lines.join('\n'), flags: MessageFlags.Ephemeral });
+            const components = rulesUrl
+              ? [
+                  new ActionRowBuilder<ButtonBuilder>().addComponents(
+                    new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('改正・Observer 投票').setURL(`${rulesUrl}/changes`),
+                    new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('国会記録・拒否権').setURL(`${rulesUrl}/records`),
+                  ),
+                ]
+              : undefined;
+            await interaction.reply({ content: lines.join('\n'), ...(components ? { components } : {}), flags: MessageFlags.Ephemeral });
             return;
           }
 
@@ -188,8 +295,10 @@ export function createGovernanceLaw(): LawModule<GovernanceLawApi> {
             triggerId: 'manual_govern_request',
             reason: focus,
           });
+          const remainingPending = api.listPendingAmendments(interaction.guildId).length;
+          const pendingNote = remainingPending > 0 ? ` / スロット切替後に継続予定 ${remainingPending} 件` : '';
           await interaction.editReply({
-            content: `定期統治サイクル完了（\`${run.runId}\`, 措置 ${run.actions.length} 件, 提出改正 ${run.initiatedProposalIds.length} 件）:\n${run.summary.slice(0, 600)}`,
+            content: `定期統治サイクル完了（\`${run.runId}\`, 措置 ${run.actions.length} 件, 提出改正 ${run.initiatedProposalIds.length} 件${pendingNote}）:\n${run.summary.slice(0, 600)}`,
           });
         },
       },
@@ -214,6 +323,25 @@ export function createGovernanceLaw(): LawModule<GovernanceLawApi> {
     },
     async onEvent(event: RuntimeEvent, ctx: LawExecutionContext) {
       ctxRef = ctx;
+      // Seamless 1-loop continuation: right after a Watchdog slot switch finishes booting,
+      // immediately resume draining any remaining persisted amendment packages from the same loop
+      // (instead of waiting 60s for the next periodic-cycle tick).
+      if (event.type === 'ready') {
+        const readyIds = Array.isArray(event.guildIds) ? event.guildIds.map(String).filter(Boolean) : [];
+        if (readyIds[0]) readyGuildId = readyIds[0];
+        const guildId = primaryGuildId();
+        if (guildId && api.listPendingAmendments(guildId).length > 0 && !isGovernanceLoopBusy()) {
+          const t = setTimeout(() => {
+            if (!isGovernanceLoopBusy()) {
+              void api.drainPendingAmendments(guildId).catch((err) => {
+                ctx.log('warn', 'Post-boot pending amendment drain failed', { error: String(err) });
+              });
+            }
+          }, 2_000);
+          t.unref?.();
+        }
+        return;
+      }
       // Handle signed Web OAuth Observer Veto actions ONLY (zero Discord chat-event governance!)
       if (event.type === 'webAction') {
         const action = event.action as SignedHumanAction | undefined;
@@ -240,7 +368,7 @@ export function createGovernanceLaw(): LawModule<GovernanceLawApi> {
       const guildId = primaryGuildId();
       if (!guildId) return;
 
-      if (scheduleId === 'proposal-windows' || scheduleId === 'governance-housekeeping') {
+      if (scheduleId === 'proposal-windows') {
         // Fast $0 housekeeping only: check due proposal pre/post-veto windows (60s timeout).
         await api.advanceOpenProposals(guildId);
         return;

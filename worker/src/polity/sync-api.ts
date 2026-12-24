@@ -75,7 +75,14 @@ async function handleHostSyncApiInner(request: Request, env: PolityEnv, url: URL
     const body = (await request.json()) as {
       guildId?: string;
       proposalId?: string;
-      entries?: Array<{ userId: string; score: number; reason: string; overriddenByHuman?: boolean }>;
+      entries?: Array<{
+        userId: string;
+        relevant?: boolean;
+        approvalPct?: number | null;
+        score?: number;
+        reason: string;
+        updatedAtMs?: number;
+      }>;
     };
     const guildId = String(body.guildId ?? '');
     const proposalId = String(body.proposalId ?? '');
@@ -85,15 +92,25 @@ async function handleHostSyncApiInner(request: Request, env: PolityEnv, url: URL
       for (let i = 0; i < entries.length; i += 50) {
         const chunk = entries.slice(i, i + 50);
         await env.LAWS.batch(
-          chunk.map((e) =>
-            env.LAWS.prepare(`
+          chunk.map((e) => {
+            const entryTs = Number.isFinite(Number(e.updatedAtMs)) && Number(e.updatedAtMs) > 0 ? Number(e.updatedAtMs) : now;
+            let storedPct = -1;
+            if (e.relevant === false || e.approvalPct === null) {
+              storedPct = -1;
+            } else if (typeof e.approvalPct === 'number' && Number.isFinite(e.approvalPct)) {
+              storedPct = Math.round(Math.max(0, Math.min(100, e.approvalPct)) * 10) / 10;
+            } else if (typeof e.score === 'number' && Number.isFinite(e.score)) {
+              storedPct = e.score < 0 ? -1 : Math.round(Math.max(0, Math.min(100, e.score)) * 10) / 10;
+            }
+            return env.LAWS.prepare(`
               INSERT INTO polity_proposal_citizen_evals (guild_id, proposal_id, user_id, score, reason, overridden_by_human, updated_at_ms)
-              VALUES (?1,?2,?3,?4,?5,?6,?7)
+              VALUES (?1,?2,?3,?4,?5,0,?6)
               ON CONFLICT(guild_id, proposal_id, user_id) DO UPDATE SET
                 score=excluded.score, reason=excluded.reason,
-                overridden_by_human=excluded.overridden_by_human, updated_at_ms=excluded.updated_at_ms
-            `).bind(guildId, proposalId, String(e.userId), Number(e.score ?? 0), String(e.reason ?? '').slice(0, 300), e.overriddenByHuman ? 1 : 0, now),
-          ),
+                overridden_by_human=0, updated_at_ms=excluded.updated_at_ms
+              WHERE excluded.updated_at_ms >= polity_proposal_citizen_evals.updated_at_ms
+            `).bind(guildId, proposalId, String(e.userId), storedPct, String(e.reason ?? '').slice(0, 300), entryTs);
+          }),
         );
       }
     }
@@ -106,10 +123,13 @@ async function handleHostSyncApiInner(request: Request, env: PolityEnv, url: URL
       commitSha?: string;
       files?: Array<{ path: string; tier: string; sha256: string; sizeBytes: number; content: string }>;
       updatedAtMs?: number;
+      finalize?: boolean;
     };
     const guildId = String(body.guildId ?? '');
     const commitSha = String(body.commitSha ?? 'genesis');
-    const syncTs = Math.max(Number(body.updatedAtMs ?? 0), Date.now());
+    const hasExplicitSyncTs = Number.isFinite(Number(body.updatedAtMs)) && Number(body.updatedAtMs) > 0;
+    const syncTs = hasExplicitSyncTs ? Number(body.updatedAtMs) : Date.now();
+    const shouldFinalize = body.finalize !== false;
     const files = Array.isArray(body.files) ? body.files : [];
     const allowed = files
       .map((f) => ({ ...f, normalized: normalizeAllowedCodePath(f.path) }))
@@ -129,10 +149,12 @@ async function handleHostSyncApiInner(request: Request, env: PolityEnv, url: URL
         ),
       );
     }
-    if (allowed.length > 0) {
+    // Prune stale files when finalizing a batch, including when the final chunk had 0 allowed files
+    // (as long as an explicit multi-chunk finalize timestamp was supplied so empty requests cannot wipe D1).
+    if (shouldFinalize && (allowed.length > 0 || (body.finalize === true && hasExplicitSyncTs))) {
       await env.LAWS.prepare(`DELETE FROM polity_code_files WHERE guild_id = ?1 AND updated_at_ms < ?2`).bind(guildId, syncTs).run();
     }
-    return jsonResponse({ ok: true, syncedFiles: allowed.length });
+    return jsonResponse({ ok: true, syncedFiles: allowed.length, finalized: shouldFinalize });
   }
 
   if (request.method === 'PUT' && url.pathname === '/api/polity/chronicle') {
@@ -214,6 +236,7 @@ async function handleHostSyncApiInner(request: Request, env: PolityEnv, url: URL
       ON CONFLICT(guild_id, user_id) DO UPDATE SET
         human_text=excluded.human_text, auto_draft=excluded.auto_draft,
         max_chars=excluded.max_chars, updated_at_ms=excluded.updated_at_ms
+      WHERE excluded.updated_at_ms >= polity_citizen_contexts.updated_at_ms
     `)
       .bind(
         String(body.guildId),

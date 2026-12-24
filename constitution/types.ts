@@ -2,7 +2,7 @@
  * Self-contained Canonical Constitutional Types (`constitution/types.ts`).
  *
  * SINGLE SOURCE OF TRUTH for all Constitutional, AI, Ballot, Gate, and Law-Runtime contracts.
- * INVARIANT: `constitution/` MUST NOT import anything from `laws/`, `host/`, or `src/`.
+ * INVARIANT: `constitution/` MUST NOT import anything from `laws/` or `host/`.
  * Everything in this directory is extractable & runnable in complete isolation by the Watchdog gate.
  */
 
@@ -135,7 +135,6 @@ export type CapabilityPermission =
   | 'db.xp'
   | 'db.archive.read'
   | 'db.archive.write'
-  | 'db.memory'
   | 'git.sandbox'
   | 'watchdog.propose'
   | 'watchdog.rollback'
@@ -151,8 +150,8 @@ export type HumanActionKind =
   | 'observer_executive_approve'
   | 'observer_executive_veto'
   | 'citizen_context_edit'
+  | 'citizen_context_auto'
   | 'citizen_context_delete'
-  | 'citizen_proposal_override'
   | 'citizen_case_defense';
 
 export interface HumanActionPayload {
@@ -182,15 +181,19 @@ export type ObserverTally = ObserverVoteTally;
 /**
  * Deterministic High-Information Ballot Summary verified by the isolated `H_old`
  * Constitutional Gatekeeper (`constitution/amendment.ts`).
+ * Uses a 0%–100% weighted approval rate over relevant active citizens (> 50% passes; irrelevant = abstention).
  */
 export interface BallotGateSummary {
   readonly totalActiveCitizens: number;
   readonly evaluatedCitizens: number;
-  readonly netScore: number;
+  readonly approvalRatePct: number;
   readonly supportCount: number;
   readonly opposeCount: number;
-  readonly neutralCount: number;
+  readonly abstainCount: number;
+  readonly relevantWeight: number;
+  readonly weightedMargin: number;
   readonly earlyStopped?: boolean;
+  readonly consistencyChecksPassed?: boolean;
 }
 export type ConstitutionalBallotSummary = BallotGateSummary;
 
@@ -211,6 +214,8 @@ export interface GateEvidence {
   readonly mode: 'enact' | 'post_veto_check';
   /** Optional enacted commit targeted by `post_veto_check` (enables exact `git revert` if newer commits landed). */
   readonly targetCommit?: string;
+  /** Optional deadline timestamp for `post_veto_check` (votes cast after deadline are ignored). */
+  readonly postVetoDeadlineMs?: number;
   readonly socialBallot?: BallotGateSummary;
 }
 export type ConstitutionalGateEvidence = GateEvidence;

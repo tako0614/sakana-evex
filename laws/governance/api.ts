@@ -30,6 +30,8 @@ export interface AmendmentPlan {
   readonly problemStatement: string;
   readonly evidenceSummary: string;
   readonly targetPaths: readonly string[];
+  /** Originating GovernanceCycleRecord runId so post-slot-switch resumes append to the same cycle record. */
+  readonly cycleRunId?: string;
 }
 
 export interface ProposalRecord {

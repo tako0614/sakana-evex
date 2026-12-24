@@ -1,21 +1,23 @@
 import Database from 'better-sqlite3';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
+import { POLITY_CONFIG, resolveConfigPath } from '../../config.js';
 import type { SignedHumanAction } from './types.js';
 
 export interface StoragePaths {
   readonly polityDbPath: string;
   readonly databaseDbPath: string;
   readonly archiveDbPath: string;
-  readonly memoryDbPath: string;
 }
 
 export function resolveStoragePaths(overrides: Partial<StoragePaths> = {}): StoragePaths {
   return {
-    polityDbPath: overrides.polityDbPath ?? process.env.POLITY_DB_PATH ?? 'polity.sqlite',
-    databaseDbPath: overrides.databaseDbPath ?? process.env.DATABASE_PATH ?? 'database.sqlite',
-    archiveDbPath: overrides.archiveDbPath ?? process.env.ARCHIVE_DB_PATH ?? 'archive.sqlite',
-    memoryDbPath: overrides.memoryDbPath ?? process.env.MEMORY_DB_PATH ?? 'memory.sqlite',
+    polityDbPath:
+      overrides.polityDbPath ?? resolveConfigPath(process.env.POLITY_DB_PATH, POLITY_CONFIG.runtime.polityDbPath, 'polity.sqlite'),
+    databaseDbPath:
+      overrides.databaseDbPath ?? resolveConfigPath(process.env.DATABASE_PATH, POLITY_CONFIG.runtime.databaseDbPath, 'database.sqlite'),
+    archiveDbPath:
+      overrides.archiveDbPath ?? resolveConfigPath(process.env.ARCHIVE_DB_PATH, POLITY_CONFIG.runtime.archiveDbPath, 'archive.sqlite'),
   };
 }
 
@@ -36,8 +38,8 @@ export class PolityStorage {
   readonly paths: StoragePaths;
   readonly polityDb: Database.Database;
   private databaseDbCache: Database.Database | null = null;
-  private archiveDbCache: Database.Database | null = null;
-  private memoryDbCache: Database.Database | null = null;
+  private archiveDbRwCache: Database.Database | null = null;
+  private archiveDbRoCache: Database.Database | null = null;
 
   constructor(overrides: Partial<StoragePaths> = {}) {
     this.paths = resolveStoragePaths(overrides);
@@ -424,17 +426,16 @@ export class PolityStorage {
   }
 
   getArchiveDb(readonly = false): Database.Database {
-    if (!this.archiveDbCache) {
-      this.archiveDbCache = openSqlite(this.paths.archiveDbPath, readonly);
+    if (readonly) {
+      if (!this.archiveDbRoCache) {
+        this.archiveDbRoCache = openSqlite(this.paths.archiveDbPath, true);
+      }
+      return this.archiveDbRoCache;
     }
-    return this.archiveDbCache;
-  }
-
-  getMemoryDb(readonly = false): Database.Database {
-    if (!this.memoryDbCache) {
-      this.memoryDbCache = openSqlite(this.paths.memoryDbPath, readonly);
+    if (!this.archiveDbRwCache) {
+      this.archiveDbRwCache = openSqlite(this.paths.archiveDbPath, false);
     }
-    return this.memoryDbCache;
+    return this.archiveDbRwCache;
   }
 
   async backupPolityDb(destPath: string): Promise<void> {
@@ -445,10 +446,10 @@ export class PolityStorage {
   close(): void {
     this.polityDb.close();
     this.databaseDbCache?.close();
-    this.archiveDbCache?.close();
-    this.memoryDbCache?.close();
+    this.archiveDbRwCache?.close();
+    this.archiveDbRoCache?.close();
     this.databaseDbCache = null;
-    this.archiveDbCache = null;
-    this.memoryDbCache = null;
+    this.archiveDbRwCache = null;
+    this.archiveDbRoCache = null;
   }
 }

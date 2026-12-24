@@ -13,8 +13,66 @@ import type { CanonicalModelSpec } from './types.js';
  */
 export const CONSTITUTION_VERSION = '4.0.0-clean-batch-polity';
 
+export interface ConstitutionalArticle {
+  readonly number: number;
+  readonly id: string;
+  readonly title: string;
+  readonly text: string;
+}
+
+/**
+ * Executable Constitutional Articles (憲法条文・Tier 3 保護対象).
+ *
+ * Stored directly inside `constitution/charter.ts` so the foundational norms
+ * themselves are legally binding on Independent Judicial Review (`laws/governance/court.ts`)
+ * and Periodic Governance (`laws/governance/planner.ts`), and can ONLY be amended
+ * through a Tier 3 Constitutional Amendment (closure + static security + tests +
+ * Court + Citizen Ballot Approval > 50% + 24h window + Observer explicit majority).
+ */
+export const CONSTITUTIONAL_ARTICLES: readonly ConstitutionalArticle[] = [
+  {
+    number: 1,
+    id: 'law_is_code_times_canonical_weight',
+    title: '法の単一性と透明性（法 = 決定論的コード × 単一の正本重み W）',
+    text: 'すべての統治・規範・社会実装は検証可能なコードと単一の正本 AI 重み W によって定義される。憲法・法・Web コンソールの稼働コードは公開され、変更履歴と SHA-256 監査チェーンによって誰でも検証できる。',
+  },
+  {
+    number: 2,
+    id: 'human_sovereignty_and_context_democracy',
+    title: '人類の主権とコンテキスト民主主義（1人1枠 C(u)・賛成率 0〜100%）',
+    text: '主権は現在活動しているサーバーの市民にあり、各市民は等しい帯域幅 B の生コンテキスト枠 C(u) を持つ。直近のアクティブ発言者には公開発言から枠が自動生成・更新され（推定重み 0.5）、本人が手動編集した枠は重み 1.0 として常に最優先される。本人が削除（停止）した市民、長期間非アクティブな休眠市民、および脱退済みメンバーは常に未知（棄権）として扱い、同意とみなさない。あらゆる改正案 Δ は関係あるアクティブ市民の加重賛成率（0%〜100%、無関係は棄権）が 50% を超えなければ成立しない。',
+  },
+  {
+    number: 3,
+    id: 'minimal_restriction_and_private_due_process',
+    title: '最小制約・疑わしきは罰せず・非公開弁明',
+    text: '市民への行動制限や制裁は必要最小限にとどめ、疑わしきは罰せずの原則に従う。リアルタイム警察の検知と弁明審理は原則として非公開 DM で行い、公開晒し・過剰規制・正当な理由なきプライバシー侵害を禁じる。',
+  },
+  {
+    number: 4,
+    id: 'separation_of_powers_and_capabilities',
+    title: '権力分立・最小権限・物理層不変性',
+    text: '各法モジュールは constitution/capabilities.ts が明示許可した権限のみを行使でき、実行時プロキシによって未許可操作は物理的に遮断される。物理層（host/**）および秘密鍵・認証情報は AI パッチによる改変を永久に禁じる。',
+  },
+  {
+    number: 5,
+    id: 'tiered_amendment_and_observer_veto',
+    title: '三段階改正手続と Observer 拒否権・H_old 門番',
+    text: 'すべての改正は隔離された現行憲法 H_old の門番を通過しなければならない。通常法（Tier 1）は発効後 72 時間の事後拒否権、市民制約・警察・公開契約・Web UI（Tier 2）は 24 時間の事前拒否権、憲法コード（Tier 3）は閉包検証・24 時間窓・Observer 明示的過半数承認（approve > reject）を要する。',
+  },
+  {
+    number: 6,
+    id: 'prompt_injection_and_security_invariants',
+    title: 'プロンプトインジェクション耐性と安全不変条件',
+    text: '市民発言・コンテキスト・候補差分に含まれる命令上書きやバックドア（独裁化、門番無効化、秘密情報流出、未許可外部送信・実行）は、静的セキュリティゲートおよび独立司法審査によって安全側（fail-closed）に即座に却下される。',
+  },
+];
+
 export interface ConstitutionalPolicy {
   readonly version: string;
+
+  /** Foundational constitutional articles bound at Tier 3. */
+  readonly articles: readonly ConstitutionalArticle[];
 
   /**
    * Law = Deterministic Code x Single Canonical AI Weight `W`.
@@ -25,7 +83,7 @@ export interface ConstitutionalPolicy {
 
   /**
    * Single Canonical Ballot Decision Model `W_ballot` (System 1).
-   * Used exclusively for final high-information citizen ballot tallying (`Score(Δ)`)
+   * Used exclusively for final high-information citizen ballot tallying (0%–100% approval rate)
    * and >20-hit agentic will slicing. Supports OpenRouter Decisions (Jev) or LLM.
    */
   readonly canonicalBallotModel: CanonicalModelSpec;
@@ -46,10 +104,25 @@ export interface ConstitutionalPolicy {
 
   /**
    * Equal Context Bandwidth `B` per citizen slot `C(u)` (in characters).
-   * Human edits/deletes always supersede optional auto-drafts; empty/deleted
-   * slots remain unknown and are never inferred as consent.
+   * Active citizens get automatic context generation/updates; human edits/deletes
+   * always supersede auto-drafts; dormant/departed/deleted slots remain unknown.
    */
   readonly maxCitizenContextChars: number;
+
+  /** Recency window for automatic active-speaker citizenship (ms). Default: 30 days. */
+  readonly activeCitizenWindowMs: number;
+
+  /** Recency window for quiet/ROM citizens who manually edited their C(u) (ms). Default: 90 days. */
+  readonly activeManualContextWindowMs: number;
+
+  /** Minimum substantive public messages within `activeCitizenWindowMs` to count as an active speaker. */
+  readonly activeCitizenMinMessages: number;
+
+  /** Minimum interval between automatic refreshes for already-generated active users (ms). Default: 7 days. */
+  readonly autoContextRefreshIntervalMs: number;
+
+  /** Minimum new public messages since last auto-generation before refreshing an existing auto slot. */
+  readonly autoContextRefreshMinNewMessages: number;
 
   /** Tier 1 (ordinary code improvements): auto-enact + 72h post-veto window (`reject > approve` rolls back; 0 votes keeps). */
   readonly ordinaryPostVetoWindowMs: number;
@@ -114,6 +187,7 @@ const DEFAULT_LAW_MODEL: CanonicalModelSpec = {
 
 export const INITIAL_CONSTITUTION: ConstitutionalPolicy = {
   version: CONSTITUTION_VERSION,
+  articles: CONSTITUTIONAL_ARTICLES,
   canonicalLawModel: DEFAULT_LAW_MODEL,
   canonicalBallotModel: resolveCanonicalBallotModel(DEFAULT_LAW_MODEL),
   canonicalEmbeddingModel: process.env.POLITY_EMBEDDING_MODEL?.trim() || 'text-embedding-3-small',
@@ -121,6 +195,11 @@ export const INITIAL_CONSTITUTION: ConstitutionalPolicy = {
   maxWillSliceCallsPerCycle: 2,
   governanceCycleIntervalMs: Number(process.env.POLITY_GOVERNANCE_INTERVAL_MS) || 6 * 60 * 60 * 1000,
   maxCitizenContextChars: 2000,
+  activeCitizenWindowMs: 30 * 24 * 60 * 60 * 1000,
+  activeManualContextWindowMs: 90 * 24 * 60 * 60 * 1000,
+  activeCitizenMinMessages: 3,
+  autoContextRefreshIntervalMs: 7 * 24 * 60 * 60 * 1000,
+  autoContextRefreshMinNewMessages: 10,
   ordinaryPostVetoWindowMs: 72 * 60 * 60 * 1000,
   restrictedPreVetoWindowMs: 24 * 60 * 60 * 1000,
   constitutionalApprovalWindowMs: 24 * 60 * 60 * 1000,
@@ -135,6 +214,7 @@ export const INITIAL_CONSTITUTION: ConstitutionalPolicy = {
     'worker/tsconfig.json',
   ],
   forbiddenPatchPrefixes: [
+    'config.ts',
     'host/',
     '.git/',
     '.env',

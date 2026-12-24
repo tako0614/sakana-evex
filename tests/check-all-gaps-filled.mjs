@@ -15,8 +15,8 @@ import { WatchdogIpcClient, WatchdogIpcServer } from '../host/watchdog/ipc.ts';
 import { createAndVerifyProposalPatch } from '../host/watchdog/sandbox.ts';
 import { EVAL_BATCH_SIZE } from '../laws/democracy/index.ts';
 import { VEX_BOT_LAW_POLICY } from '../laws/society/vex-bot/index.ts';
-import { runAgent } from '../src/agent/llm.ts';
-import { buildSystemPrompt } from '../src/agent/prompt.ts';
+import { runAgent } from '../laws/society/vex-bot/agent/llm.ts';
+import { buildSystemPrompt } from '../laws/society/vex-bot/agent/prompt.ts';
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const SIGNING_KEY = 'gaps-filled-exclusive-watchdog-key-0123456789abcdef';
@@ -71,7 +71,6 @@ process.on('SIGTERM', () => process.exit(0));
       polityDbPath: join(tmpDir, 'polity.sqlite'),
       databaseDbPath: join(tmpDir, 'database.sqlite'),
       archiveDbPath: join(tmpDir, 'archive.sqlite'),
-      memoryDbPath: join(tmpDir, 'memory.sqlite'),
     });
 
     // Seed multi-year archive messages using REAL production archive.sqlite schema (message_id, is_bot, channels.is_private)
@@ -134,26 +133,59 @@ process.on('SIGTERM', () => process.exit(0));
     delete process.env.POLITY_SIGNING_KEY;
     delete process.env.POLITY_SIGNING_KEY_PATH;
 
-    // Also test IPC role spoofing defense: child claims fake Observer role for non-observer -> Watchdog ignores claim & checks roleFetcher!
-    const spoofSealed = await ipcClient.call('seal_discord_action', {
-      actionId: 'act-spoof',
-      kind: 'observer_rollback',
+    // Also test IPC Observer signing-oracle defense + live roleFetcher verification:
+    // 1. Compromised child CANNOT mint Observer votes via unsigned `seal_discord_action`!
+    await assert.rejects(
+      () =>
+        ipcClient.call('seal_discord_action', {
+          actionId: 'act-spoof',
+          kind: 'observer_rollback',
+          guildId: GUILD_ID,
+          actorUserId: 'fake-observer',
+          actorRoleIds: [OBSERVER_ROLE], // forged claim from compromised child!
+          targetId: 'prop-ipc-1',
+          timestampMs: now,
+          data: {},
+        }),
+      /Observer actions cannot be sealed via unsigned child IPC/,
+    );
+    // 2. Non-observer citizen action seals cleanly with stripped roles (ignoring forged role claim)
+    const citizenSealed = await ipcClient.call('seal_discord_action', {
+      actionId: 'act-cit-1',
+      kind: 'citizen_context_edit',
       guildId: GUILD_ID,
       actorUserId: 'fake-observer',
-      actorRoleIds: [OBSERVER_ROLE], // forged claim from compromised child!
-      targetId: 'prop-ipc-1',
+      actorRoleIds: [OBSERVER_ROLE],
+      targetId: 'fake-observer',
       timestampMs: now,
-      data: {},
+      data: { text: 'hello' },
     });
-    assert.deepEqual(spoofSealed.actorRoleIds, ['role-regular']);
+    assert.deepEqual(citizenSealed.actorRoleIds, []);
+    // 3. Forged HMAC on `verify_web_action` is strictly rejected, and valid HMAC has roles overwritten by live roleFetcher
     await assert.rejects(
       () =>
         ipcClient.call('verify_web_action', {
-          action: { ...spoofSealed, signature: 'f'.repeat(64) },
+          action: { ...citizenSealed, kind: 'observer_rollback', signature: 'f'.repeat(64) },
         }),
       /Invalid HMAC/,
     );
-    console.log('[PASS] Gap 3: True OS secret-stripping, Unix-socket IPC signer, and spoofed role/HMAC rejection');
+    const spoofedWebVote = signHumanAction(
+      {
+        actionId: 'act-web-spoof-role',
+        kind: 'observer_rollback',
+        guildId: GUILD_ID,
+        actorUserId: 'fake-observer',
+        actorRoleIds: [OBSERVER_ROLE],
+        targetId: 'prop-ipc-1',
+        source: 'web_oauth',
+        timestampMs: now,
+        data: { choice: 'rollback' },
+      },
+      SIGNING_KEY,
+    );
+    const verifiedWebVote = await ipcClient.call('verify_web_action', { action: spoofedWebVote });
+    assert.deepEqual(verifiedWebVote.actorRoleIds, ['role-regular']);
+    console.log('[PASS] Gap 3: True OS secret-stripping, Unix-socket IPC signer, Observer oracle block & spoofed role/HMAC rejection');
 
     // Boot unprivileged stack wired ONLY to ipcClient (zero signingKey in child!)
     const editedDiscordCards = [];
@@ -191,7 +223,7 @@ process.on('SIGTERM', () => process.exit(0));
       now: () => now,
     });
     await runtime.reconcileAll();
-    assert.equal(runtime.getStatus().loadedDomains.length, 8);
+    assert.equal(runtime.getStatus().loadedDomains.length, 7);
 
     // Gap 1: Stratified full-log Chronicle + Topic Dossiers + Post-Enactment Sunset Review
     let evalBatchCalls = 0;
@@ -251,15 +283,17 @@ process.on('SIGTERM', () => process.exit(0));
         const userText = req.messages.map((m) => m.content ?? '').join('\n');
         const ids = [...userText.matchAll(/userId="([^"]+)"/g)].map((m) => m[1]);
         const isBadApproach = userText.includes('restrictive-bad');
-        const scores = ids.map((id, idx) => ({
-          userId: id,
-          score: isBadApproach && idx === 0 ? -2 : isBadApproach ? 0 : 2,
-          reason: isBadApproach ? '厳格すぎる制約' : '市民の方向性に合致',
-        }));
+        const votes = ids.map((id, idx) =>
+          isBadApproach
+            ? idx === 0
+              ? { userId: id, relevant: true, approvalPct: 0, reason: '厳格すぎる制約' }
+              : { userId: id, relevant: false, approvalPct: null, reason: '無関係' }
+            : { userId: id, relevant: true, approvalPct: 100, reason: '市民の方向性に合致' },
+        );
         return {
           provider: 'openai',
           model: INITIAL_CONSTITUTION.canonicalLawModel.model,
-          text: JSON.stringify({ scores }),
+          text: JSON.stringify({ votes }),
           toolCalls: [],
           finishReason: 'stop',
           usage: { promptTokens: 200, completionTokens: 80, cachedTokens: 0, estimatedUsd: 0.0002 },
@@ -308,18 +342,27 @@ process.on('SIGTERM', () => process.exit(0));
     assert.ok(strata.every((s) => s.sampledMessages.length > 0));
     assert.equal(strata.flatMap((s) => s.sampledMessages).some((m) => m.id === 'priv-1'), false, 'Private channel messages must never leak into historical strata');
 
+    const authorSamples = archiveApi.sampleActiveAuthorMessages(GUILD_ID, { minMessages: 3, maxAuthors: 20, samplesPerAuthor: 10 });
+    assert.ok(authorSamples.length >= 1, 'sampleActiveAuthorMessages must return active public authors');
+    assert.equal(
+      authorSamples.flatMap((a) => a.messages).some((m) => m.id === 'priv-1'),
+      false,
+      'Private channel messages must never leak into sampleActiveAuthorMessages',
+    );
+
     const govApi = runtime.getService('governance');
     const compiled = await govApi.compileChronicle(GUILD_ID);
     assert.equal(compiled.dossiers.length, 1);
-    assert.ok(govApi.listChronicleDocuments(GUILD_ID, 'epoch').length >= 1);
+    assert.ok(
+      govApi.listChronicleDocuments(GUILD_ID, 'epoch').length >= 4,
+      '1-loop chronicle must compile ALL remaining non-empty historical epochs in a single pass',
+    );
+    assert.equal(storage.getLawKv('governance', `epoch_cursor:${GUILD_ID}`), 8, 'epoch_cursor must reach 8 in 1 pass');
     // Quiet-period guard: once all 8 epochs are complete and 0 new messages arrive, compileChronicle skips redundant LLM work!
-    storage.polityDb
-      .prepare(`INSERT OR REPLACE INTO law_kv (domain, key, value_json, updated_at_ms) VALUES ('governance', ?, '8', ?)`)
-      .run(`epoch_cursor:${GUILD_ID}`, now);
     const quietSkip = await govApi.compileChronicle(GUILD_ID);
     assert.equal(quietSkip.whitepaper.version, compiled.whitepaper.version, 'Quiet period with 0 new messages must skip whitepaper recompilation');
     assert.equal(quietSkip.dossiers.length, 0);
-    console.log('[PASS] Gap 1: Stratified full-log epochs, topic dossiers, whitepaper compilation & quiet-period skip');
+    console.log('[PASS] Gap 1: Stratified full-log 1-loop all-epochs compilation, author sampler, topic dossiers & quiet-period skip');
 
     // Gap 2: Scalable Batched Equal-Bandwidth Context Democracy (25 citizens -> 3 batches, NOT 25 calls! + cache hit = 0 calls)
     const contextApi = runtime.getService('democracy');
@@ -342,7 +385,7 @@ process.on('SIGTERM', () => process.exit(0));
       diffText: '+ export const friendly = true;',
     });
     assert.equal(evalBatchCalls, Math.ceil(25 / EVAL_BATCH_SIZE)); // 0 new LLM calls (100% SQLite cache hit!)
-    assert.equal(scoreCached.meanScore, scoreFirst.meanScore);
+    assert.equal(scoreCached.approvalRatePct, scoreFirst.approvalRatePct);
 
     // Full Linear Governance Amendment Pipeline:
     //   1st draft (restrictive-bad -> negative ballot) is rejected at final ballot!
@@ -486,7 +529,7 @@ process.on('SIGTERM', () => process.exit(0));
         return {
           provider: 'openai',
           model: INITIAL_CONSTITUTION.canonicalLawModel.model,
-          text: JSON.stringify({ scores: ids.map((id) => ({ userId: id, score: 2, reason: '賛成' })) }),
+          text: JSON.stringify({ votes: ids.map((id) => ({ userId: id, relevant: true, approvalPct: 95, reason: '賛成' })) }),
           toolCalls: [],
           finishReason: 'stop',
           usage: { promptTokens: 80, completionTokens: 40, cachedTokens: 0, estimatedUsd: 0.0001 },

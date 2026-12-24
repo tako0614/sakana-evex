@@ -9,8 +9,8 @@ import type { CapabilityPermission, LawModuleManifest } from './types.js';
  */
 export const CONSTITUTIONAL_CAPABILITY_GRANTS: Readonly<Record<string, readonly CapabilityPermission[]>> = {
   // Polity Core (clean 3-block separation of powers)
-  democracy: ['db.polity.read', 'db.polity.write', 'db.archive.read', 'discord.commands', 'discord.send', 'ai.canonical', 'web.sync', 'audit.append'],
-  police: ['discord.read', 'discord.send', 'discord.moderate', 'discord.roles', 'db.polity.read', 'db.polity.write', 'ai.canonical', 'audit.append'],
+  democracy: ['discord.read', 'db.polity.read', 'db.polity.write', 'db.archive.read', 'discord.commands', 'discord.send', 'ai.canonical', 'web.sync', 'audit.append'],
+  police: ['discord.read', 'discord.send', 'discord.commands', 'discord.moderate', 'discord.roles', 'db.polity.read', 'db.polity.write', 'ai.canonical', 'audit.append'],
   governance: [
     'discord.read',
     'discord.send',
@@ -30,9 +30,8 @@ export const CONSTITUTIONAL_CAPABILITY_GRANTS: Readonly<Record<string, readonly 
 
   // Society implementation laws
   'society/archive': ['discord.read', 'discord.commands', 'discord.send', 'db.archive.read', 'db.archive.write'],
-  'society/vex-bot': ['discord.read', 'discord.send', 'discord.commands', 'ai.society', 'db.archive.read', 'db.memory', 'db.polity.read'],
+  'society/vex-bot': ['discord.read', 'discord.send', 'discord.commands', 'ai.society', 'db.archive.read', 'db.polity.read'],
   'society/community-life': ['discord.read', 'discord.send', 'discord.commands', 'db.xp', 'ai.society'],
-  'society/memory-wiki': ['discord.read', 'discord.commands', 'discord.send', 'db.memory', 'db.archive.read', 'web.sync'],
   'society/web-portal': ['db.polity.read', 'web.sync'],
 };
 
@@ -58,7 +57,7 @@ const RESERVED_CORE_DOMAINS = new Set(['democracy', 'police', 'governance']);
 export function resolveGrantedCapabilities(manifest: LawModuleManifest): ReadonlySet<CapabilityPermission> {
   const allowedList =
     CONSTITUTIONAL_CAPABILITY_GRANTS[manifest.domain] ??
-    (manifest.domain && !RESERVED_CORE_DOMAINS.has(manifest.domain) && !manifest.domain.startsWith('organs/')
+    (manifest.domain && !RESERVED_CORE_DOMAINS.has(manifest.domain)
       ? DEFAULT_NEW_LAW_CAPABILITIES
       : []);
 

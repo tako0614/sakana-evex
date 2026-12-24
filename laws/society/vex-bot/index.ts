@@ -1,16 +1,16 @@
 import type { Client, Message } from 'discord.js';
 import type { AiMessage, AiModelSpec, AiToolCall, AiToolDefinition, LawCommandSpec, LawExecutionContext, LawModule, RuntimeEvent } from '../../../constitution/types.js';
-import { agentCommands } from '../../../src/agent/commands.js';
-import { agentEnabled } from '../../../src/agent/config.js';
-import { handleAgentRequest, isAgentRequest } from '../../../src/agent/index.js';
-import { sweepStaleIndicators } from '../../../src/agent/indicators.js';
-import { setUnifiedSocietyAiBridge } from '../../../src/agent/llm.js';
-import { setVexLawPolicyProvider } from '../../../src/agent/prompt.js';
-import { isAgentBanned, pruneCalls } from '../../../src/agent/ratelimit.js';
-import { canBotSpeak } from '../../../src/archive/permissions.js';
-import { mimicCommands } from '../../../src/mimic/command.js';
-import { AmbientJudge, type VexMessage } from '../../../src/vex/ambient.js';
-import { vexCommands } from '../../../src/vex/command.js';
+import { agentCommands } from './agent/commands.js';
+import { agentEnabled } from './agent/config.js';
+import { handleAgentRequest, isAgentRequest } from './agent/index.js';
+import { sweepStaleIndicators } from './agent/indicators.js';
+import { setUnifiedSocietyAiBridge } from './agent/llm.js';
+import { setVexLawPolicyProvider } from './agent/prompt.js';
+import { isAgentBanned, pruneCalls } from './agent/ratelimit.js';
+import { canBotSpeak } from '../archive/lib/permissions.js';
+import { mimicCommands } from './mimic/command.js';
+import { AmbientJudge, type VexMessage } from './vex/ambient.js';
+import { vexCommands } from './vex/command.js';
 import type { VexBotLawApi, VexBotLawPolicy } from './api.js';
 
 /**
@@ -115,7 +115,7 @@ export function createVexBotLaw(): LawModule<VexBotLawApi> {
       title: 'VexちゃんAI対話法',
       version: '1.0.0',
       summary: 'Vexちゃん（AI対話・自発参加・ブラウザ/検索ツール・ローカルmimicモデル）を法モジュールとして定義。',
-      capabilities: ['discord.read', 'discord.send', 'discord.commands', 'ai.society', 'db.archive.read', 'db.memory', 'db.polity.read'],
+      capabilities: ['discord.read', 'discord.send', 'discord.commands', 'ai.society', 'db.archive.read', 'db.polity.read'],
       dependsOn: ['society/archive'],
       schedules: [{ id: 'prune-agent-calls', intervalMs: 6 * 60 * 60_000, timeoutMs: 30_000 }],
       eventTimeoutMs: 120_000,

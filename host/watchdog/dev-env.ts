@@ -28,7 +28,6 @@ export type SandboxDevCheckName =
   | 'test_complete'
   | 'test_gaps'
   | 'test_lawsite'
-  | 'test_wiki'
   | 'test_agent'
   | 'full_verify';
 
@@ -45,7 +44,6 @@ export const SANDBOX_DEV_CHECK_NAMES: readonly SandboxDevCheckName[] = [
   'test_complete',
   'test_gaps',
   'test_lawsite',
-  'test_wiki',
   'test_agent',
   'full_verify',
 ];
@@ -240,7 +238,7 @@ export function getSandboxDevEnvInfo(sandboxDir: string): SandboxDevEnvInfo {
     hasTsx: existsSync(resolveTsxLoaderPath(sandboxDir)),
     secretIsolation: true,
     availableChecks: SANDBOX_DEV_CHECK_NAMES,
-    editableRoots: ['constitution/', 'laws/', 'worker/src/polity/', 'src/', 'tests/'],
+    editableRoots: ['constitution/', 'laws/', 'worker/src/polity/', 'tests/'],
     forbiddenRoots: ['host/', '.git/', '.env', 'worker/wrangler.jsonc', 'worker/.dev.vars'],
   };
 }
@@ -253,7 +251,6 @@ const SCRIPT_CHECK_MAP: Readonly<Record<string, string>> = {
   test_complete: 'tests/check-polity-complete.mjs',
   test_gaps: 'tests/check-all-gaps-filled.mjs',
   test_lawsite: 'scripts/check-lawsite.mjs',
-  test_wiki: 'scripts/check-wiki.mjs',
   test_agent: 'scripts/check-agent-runtime.mjs',
 };
 
@@ -403,9 +400,6 @@ export function planSmartVerifyChecks(
     if (existsSync(join(sandboxDir, 'worker', 'tsconfig.json'))) named.add('typecheck_worker');
     if (existsSync(join(sandboxDir, 'scripts', 'check-lawsite.mjs'))) named.add('test_lawsite');
     if (existsSync(join(sandboxDir, 'tests', 'check-security-and-rules.mjs'))) named.add('test_security');
-    if (changedFiles.some((f) => f.startsWith('worker/src/wiki/')) && existsSync(join(sandboxDir, 'scripts', 'check-wiki.mjs'))) {
-      named.add('test_wiki');
-    }
   }
 
   if (
@@ -416,17 +410,10 @@ export function planSmartVerifyChecks(
   }
 
   if (
-    changedFiles.some((f) => f.startsWith('src/agent/') || f.startsWith('laws/society/vex-bot/')) &&
+    changedFiles.some((f) => f.startsWith('laws/society/vex-bot/') || f.startsWith('laws/society/shared/')) &&
     existsSync(join(sandboxDir, 'scripts', 'check-agent-runtime.mjs'))
   ) {
     named.add('test_agent');
-  }
-
-  if (
-    changedFiles.some((f) => f.startsWith('laws/society/memory-wiki/')) &&
-    existsSync(join(sandboxDir, 'scripts', 'check-wiki.mjs'))
-  ) {
-    named.add('test_wiki');
   }
 
   const alreadyScheduledScripts = new Set([...named].map((c) => SCRIPT_CHECK_MAP[c]).filter(Boolean));

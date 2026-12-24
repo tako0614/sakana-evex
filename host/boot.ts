@@ -1,503 +1,82 @@
 import 'dotenv/config';
-import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { classifyAmendmentTier } from '../constitution/amendment.js';
-import { computeAuditHash, GENESIS_AUDIT_HASH, type AuditBlock } from '../constitution/audit.js';
+import { POLITY_CONFIG } from '../config.js';
 import { INITIAL_CONSTITUTION } from '../constitution/charter.js';
 import { ConstitutionalRuntime } from '../constitution/runtime.js';
 import type { HostRuntimeBridge } from '../constitution/types.js';
 import { createAllLawModules } from '../laws/index.js';
-import { listAllowedPublicLawFiles, registerLivePolityInspector } from './physics/public-code.js';
+import { setExternalAiBudgetHook } from '../laws/society/shared/ai/provider.js';
 import { PhysicsAiClient } from './physics/ai.js';
 import { CloudflarePhysicsBridge } from './physics/cloudflare.js';
 import { DiscordPhysicsGateway } from './physics/discord.js';
-import { loadOrCreateSigningKey, signHumanAction } from './physics/signing.js';
+import { registerLivePolityInspector } from './physics/public-code.js';
 import { PolityStorage } from './physics/storage.js';
-import type { SignedHumanAction } from './physics/types.js';
-import { PolityWatchdog } from './watchdog/index.js';
-import { WatchdogIpcClient } from './watchdog/ipc.js';
+import {
+  appendAuditToStorage,
+  detectActiveCommit,
+  pollAndDispatchWebActions,
+  syncSlashCommandsIfChanged,
+  syncWebPortalMetadata,
+} from './sync.js';
+import { WatchdogIpcClient, type WatchdogIpcTransport } from './watchdog/ipc.js';
+
+export { appendAuditToStorage, pollAndDispatchWebActions, syncSlashCommandsIfChanged, syncWebPortalMetadata } from './sync.js';
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 
-function detectActiveCommit(repoDir: string): string {
-  if (process.env.POLITY_ACTIVE_COMMIT?.trim()) {
-    return process.env.POLITY_ACTIVE_COMMIT.trim();
-  }
-  try {
-    return execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoDir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
-  } catch {
-    return 'uncommitted-local';
-  }
-}
-
-function detectActiveVersion(repoDir: string): string {
-  if (process.env.POLITY_ACTIVE_VERSION?.trim()) {
-    return process.env.POLITY_ACTIVE_VERSION.trim();
-  }
-  try {
-    const exact = execFileSync('git', ['describe', '--tags', '--exact-match', '--match', 'v*.*.*'], {
-      cwd: repoDir,
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'pipe'],
-    }).trim();
-    if (exact) return exact;
-  } catch {
-    // Fallback when HEAD is untagged.
-  }
-  return 'v1.0.0';
-}
-
-function detectPublicRepoUrl(): string | null {
-  const explicit = process.env.POLITY_PUBLIC_MIRROR_URL?.trim();
-  if (explicit && /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(explicit.replace(/\/+$/, ''))) {
-    return explicit.replace(/\/+$/, '');
-  }
-  const remote = process.env.POLITY_PUBLIC_MIRROR_REMOTE?.trim() ?? '';
-  const m = remote.match(/^https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?)(?:\.git)?$/);
-  return m ? `https://github.com/${m[1]}` : null;
-}
-
-export function appendAuditToStorage(
-  storage: PolityStorage,
-  entry: {
-    eventType: string;
-    guildId?: string | null;
-    oldCommit?: string | null;
-    newCommit?: string | null;
-    payload: Record<string, unknown>;
-  },
-  cloudflare?: CloudflarePhysicsBridge | null,
-): AuditBlock {
-  // SQLite BEGIN IMMEDIATE transaction guarantees strictly linear, collision-free
-  // SHA-256 hash chaining even under concurrent writes across Watchdog & child slot processes!
-  const writeTx = storage.polityDb.transaction((): AuditBlock => {
-    const prevRow = storage.polityDb
-      .prepare(`SELECT created_at_ms, entry_hash FROM audit_chain ORDER BY seq DESC LIMIT 1`)
-      .get() as { created_at_ms?: number; entry_hash?: string } | undefined;
-    const prevHash = prevRow?.entry_hash ?? GENESIS_AUDIT_HASH;
-    const prevCreatedMs = typeof prevRow?.created_at_ms === 'number' ? prevRow.created_at_ms : 0;
-    const createdAtMs = Math.max(Date.now(), prevCreatedMs + 1);
-    const input = {
-      createdAtMs,
-      eventType: entry.eventType,
-      guildId: entry.guildId ?? null,
-      oldCommit: entry.oldCommit ?? null,
-      newCommit: entry.newCommit ?? null,
-      payload: entry.payload,
-      prevHash,
-    };
-    const entryHash = computeAuditHash(input);
-    const res = storage.polityDb
-      .prepare(
-        `INSERT INTO audit_chain (created_at_ms, event_type, guild_id, old_commit, new_commit, payload_json, prev_hash, entry_hash)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        input.createdAtMs,
-        input.eventType,
-        input.guildId,
-        input.oldCommit,
-        input.newCommit,
-        JSON.stringify(input.payload),
-        input.prevHash,
-        entryHash,
-      );
-    return { ...input, seq: Number(res.lastInsertRowid), entryHash };
-  });
-
-  const block = writeTx.immediate();
-  if (cloudflare?.isConfigured()) {
-    void cloudflare.pushJson('/api/polity/audit', block).catch(() => {});
-  }
-  return block;
-}
-
 /**
- * Automatically syncs Discord guild slash commands on boot ONLY when the serialized
- * command schema hash changed (e.g., after AI legislates a new command and Slot B boots).
+ * Unprivileged Polity Runtime Stack Builder (`host/boot.ts`).
+ *
+ * SECURITY INVARIANT:
+ * - This child runtime NEVER loads or holds `POLITY_SIGNING_KEY`!
+ * - ALL privileged operations (action sealing, Web OAuth verification, live Observer
+ *   role checks, bundle import, A/B slot enactment, post-veto rollback) pass strictly
+ *   through the single `WatchdogIpcTransport` (`ipcClient`).
  */
-export async function syncSlashCommandsIfChanged(options: {
-  readonly guildId: string;
-  readonly discord: Pick<DiscordPhysicsGateway, 'syncSlashCommands'>;
-  readonly runtime: ConstitutionalRuntime;
-  readonly storage: PolityStorage;
-}): Promise<{ readonly synced: boolean; readonly commandCount: number; readonly hash: string }> {
-  const commands = options.runtime.getCommandJsonList();
-  const hash = createHash('sha256').update(JSON.stringify(commands)).digest('hex');
-  const kvKey = `commands_hash:${options.guildId}`;
-  const prevHash = options.storage.getLawKv<string>('host', kvKey) ?? '';
-  if (prevHash === hash) {
-    return { synced: false, commandCount: commands.length, hash };
-  }
-  await options.discord.syncSlashCommands(commands as never, options.guildId);
-  options.storage.setLawKv('host', kvKey, hash, Date.now());
-  return { synced: true, commandCount: commands.length, hash };
-}
-
-/**
- * Pulls signed Web OAuth actions from Cloudflare Worker.
- * - In OS-isolated production (`ipcClient` set): Watchdog IPC verifies HMAC & live Discord roles!
- * - In standalone/test mode (`signingKey` set): verifies locally & optionally refreshes live Discord roles.
- */
-export async function pollAndDispatchWebActions(options: {
-  readonly guildId: string;
-  readonly sinceMs: number;
-  readonly cloudflare: CloudflarePhysicsBridge;
-  readonly storage: PolityStorage;
-  readonly runtime: ConstitutionalRuntime;
-  readonly signingKey?: string | null;
-  readonly discord?: DiscordPhysicsGateway | null;
-  readonly observerRoleId?: string | null;
-}): Promise<number> {
-  const persistedCursor = options.storage.getLastProcessedWebActionTs(options.guildId);
-  let maxTs = Math.max(options.sinceMs, persistedCursor);
-  const obsRoleId = options.observerRoleId?.trim() || null;
-
-  // Drain up to 5 pages (1,000 actions) per poll cycle so traffic spikes clear promptly
-  for (let page = 0; page < 5; page++) {
-    const querySince = maxTs > 0 ? maxTs - 1 : 0;
-    const pulled = await options.cloudflare.pullPendingWebActions(options.guildId, querySince).catch(() => []);
-    if (pulled.length === 0) break;
-
-    let dispatchedThisPage = 0;
-    for (const rawAction of pulled) {
-      maxTs = Math.max(maxTs, rawAction.timestampMs);
-      if (options.storage.hasProcessedWebAction(rawAction.actionId)) {
-        continue;
-      }
-      let finalAction: SignedHumanAction = rawAction;
-
-      const isObserverAction =
-        rawAction.kind === 'observer_vote_approve' ||
-        rawAction.kind === 'observer_vote_reject' ||
-        rawAction.kind === 'observer_rollback' ||
-        rawAction.kind === 'observer_executive_approve' ||
-        rawAction.kind === 'observer_executive_veto';
-
-      if (isObserverAction && obsRoleId && options.signingKey && options.discord?.client?.isReady() && !rawAction.data.liveDiscordRoleVerified) {
-        const guild = await options.discord.client.guilds.fetch(options.guildId).catch(() => null);
-        const member = guild ? await guild.members.fetch(rawAction.actorUserId).catch(() => null) : null;
-        const liveRoleIds = member ? [...member.roles.cache.keys()] : [];
-        finalAction = signHumanAction(
-          {
-            actionId: `${rawAction.actionId}:verified`,
-            kind: rawAction.kind,
-            guildId: rawAction.guildId,
-            actorUserId: rawAction.actorUserId,
-            actorRoleIds: liveRoleIds,
-            targetId: rawAction.targetId,
-            source: 'web_oauth',
-            timestampMs: rawAction.timestampMs,
-            data: { ...rawAction.data, liveDiscordRoleVerified: true },
-          },
-          options.signingKey,
-        );
-        options.storage.appendSignedHumanAction(finalAction);
-      }
-
-      await options.runtime.dispatchEvent({ type: 'webAction', action: finalAction });
-      options.storage.markWebActionProcessed(rawAction.actionId, rawAction.guildId, rawAction.timestampMs);
-      dispatchedThisPage += 1;
-    }
-
-    if (pulled.length < 200 || dispatchedThisPage === 0) break;
-  }
-  return maxTs;
-}
-
-export async function syncWebPortalMetadata(options: {
-  readonly guildId: string;
-  readonly cloudflare: CloudflarePhysicsBridge;
-  readonly runtime: ConstitutionalRuntime;
-  readonly storage?: PolityStorage | null;
-  readonly discord?: DiscordPhysicsGateway | null;
-  readonly observerRoleId?: string | null;
-}): Promise<void> {
-  if (!options.cloudflare.isConfigured()) return;
-  const now = Date.now();
-  const repoDir = options.runtime.host.repoDir;
-  const activeCommit = options.runtime.host.activeCommit;
-  const runtimeStatus = options.runtime.getStatus();
-
-  // 1. Executable Constitution Kernel Parameters (pure code, zero prose duplication)
-  const activeVersion = detectActiveVersion(repoDir);
-  const publicRepoUrl = detectPublicRepoUrl();
-  await options.cloudflare
-    .pushJson('/api/polity/meta', {
-      guildId: options.guildId,
-      key: 'charter',
-      value: {
-        version: INITIAL_CONSTITUTION.version,
-        activeVersion,
-        ...(publicRepoUrl ? { publicRepoUrl } : {}),
-        activeCommit,
-        canonicalLawModel: INITIAL_CONSTITUTION.canonicalLawModel,
-        canonicalBallotModel: INITIAL_CONSTITUTION.canonicalBallotModel,
-        canonicalEmbeddingModel: INITIAL_CONSTITUTION.canonicalEmbeddingModel,
-        maxCitizenContextChars: INITIAL_CONSTITUTION.maxCitizenContextChars,
-        ordinaryPostVetoWindowMs: INITIAL_CONSTITUTION.ordinaryPostVetoWindowMs,
-        restrictedPreVetoWindowMs: INITIAL_CONSTITUTION.restrictedPreVetoWindowMs,
-        constitutionalApprovalWindowMs: INITIAL_CONSTITUTION.constitutionalApprovalWindowMs,
-        circuitBreakerThreshold: INITIAL_CONSTITUTION.circuitBreakerThreshold,
-        circuitBreakerCooldownMs: INITIAL_CONSTITUTION.circuitBreakerCooldownMs,
-        defaultEventTimeoutMs: INITIAL_CONSTITUTION.defaultEventTimeoutMs,
-        constitutionalProtectedPaths: INITIAL_CONSTITUTION.constitutionalProtectedPaths,
-        forbiddenPatchPrefixes: INITIAL_CONSTITUTION.forbiddenPatchPrefixes,
-      },
-      updatedAtMs: now,
-    })
-    .catch(() => {});
-
-  // 2. Unified Active Law Modules
-  const manifests = options.runtime.listManifests();
-  const trippedSet = new Set(runtimeStatus.trippedDomains.map((t) => t.domain));
-  const modulesPayload = manifests.map((m) => {
-    const lawMdPath = join(repoDir, 'laws', m.domain, 'LAW.md');
-    const lawMd = existsSync(lawMdPath) ? readFileSync(lawMdPath, 'utf8').slice(0, 6000) : '';
-    return {
-      domain: m.domain,
-      title: m.title,
-      version: m.version,
-      tier: classifyAmendmentTier([`laws/${m.domain}/index.ts`], INITIAL_CONSTITUTION),
-      summary: m.summary,
-      capabilities: m.capabilities,
-      dependsOn: m.dependsOn ?? [],
-      schedules: (m.schedules ?? []).map((s) => ({ id: s.id, intervalMs: s.intervalMs })),
-      health: trippedSet.has(m.domain) ? 'tripped' : 'healthy',
-      lawMd,
-    };
-  });
-
-  await options.cloudflare
-    .pushJson('/api/polity/meta', {
-      guildId: options.guildId,
-      key: 'laws',
-      value: {
-        activeCommit,
-        commandNames: runtimeStatus.commandNames,
-        modules: modulesPayload,
-      },
-      updatedAtMs: now,
-    })
-    .catch(() => {});
-
-  // 3. 2B Public Codebase Snapshot (`constitution/**` and `laws/**` ONLY — NEVER `host/**` or `src/**`)
-  try {
-    const allowedFiles = listAllowedPublicLawFiles(repoDir);
-    const filesPayload = allowedFiles.map((relPath) => {
-      const content = readFileSync(join(repoDir, relPath), 'utf8');
-      return {
-        path: relPath,
-        tier: classifyAmendmentTier([relPath], INITIAL_CONSTITUTION),
-        sha256: createHash('sha256').update(content).digest('hex'),
-        sizeBytes: Buffer.byteLength(content, 'utf8'),
-        content,
-      };
-    });
-    await options.cloudflare
-      .pushJson('/api/polity/code-snapshot', {
-        guildId: options.guildId,
-        commitSha: activeCommit,
-        files: filesPayload,
-        updatedAtMs: now,
-      })
-      .catch(() => {});
-  } catch {
-    // Non-fatal if repoDir unavailable in minimal test harness.
-  }
-
-  // 4. Anonymized Live Runtime Telemetry (Case counts, Context stats, AI Spend Ledger, Sub-Polities)
-  const storage = (options.storage ?? options.runtime.host.storage) as PolityStorage | null | undefined;
-  if (storage?.polityDb) {
-    try {
-      const caseStats = storage.polityDb
-        .prepare(`SELECT rule_id AS ruleId, status, COUNT(*) AS count FROM law_cases WHERE guild_id = ? GROUP BY rule_id, status`)
-        .all(options.guildId);
-      const contextStats = storage.polityDb
-        .prepare(
-          `SELECT
-             SUM(CASE WHEN LENGTH(TRIM(human_text)) > 0 THEN 1 ELSE 0 END) AS humanCount,
-             SUM(CASE WHEN LENGTH(TRIM(human_text)) = 0 AND deleted_at_ms IS NULL AND LENGTH(TRIM(auto_draft)) > 0 THEN 1 ELSE 0 END) AS autoDraftCount,
-             SUM(CASE WHEN deleted_at_ms IS NOT NULL THEN 1 ELSE 0 END) AS deletedUnknownCount
-           FROM citizen_contexts WHERE guild_id = ?`,
-        )
-        .get(options.guildId) as Record<string, unknown> | undefined;
-      const aiLedger = storage.polityDb
-        .prepare(
-          `SELECT role, provider, model, COUNT(*) AS calls,
-                  SUM(prompt_tokens) AS promptTokens, SUM(completion_tokens) AS completionTokens,
-                  ROUND(SUM(estimated_usd), 6) AS estimatedUsd
-           FROM ai_spend_ledger
-           WHERE guild_id = ? OR guild_id IS NULL
-           GROUP BY role, provider, model
-           ORDER BY calls DESC LIMIT 20`,
-        )
-        .all(options.guildId);
-
-      await options.cloudflare
-        .pushJson('/api/polity/meta', {
-          guildId: options.guildId,
-          key: 'telemetry',
-          value: {
-            activeCommit,
-            loadedDomains: runtimeStatus.loadedDomains.length,
-            trippedDomains: runtimeStatus.trippedDomains,
-            caseStats,
-            contextStats: {
-              humanCount: Number(contextStats?.humanCount ?? 0),
-              autoDraftCount: Number(contextStats?.autoDraftCount ?? 0),
-              deletedUnknownCount: Number(contextStats?.deletedUnknownCount ?? 0),
-            },
-            aiLedger,
-          },
-          updatedAtMs: now,
-        })
-        .catch(() => {});
-
-      // Sync recent Executive Runs (with Observer Veto tallies) to Web console
-      const execRuns = storage.polityDb
-        .prepare(`SELECT * FROM executive_runs WHERE guild_id = ? ORDER BY started_at_ms DESC LIMIT 20`)
-        .all(options.guildId) as Array<Record<string, unknown>>;
-      for (const r of execRuns) {
-        await options.cloudflare
-          .pushJson('/api/polity/executive-run', {
-            guildId: String(r.guild_id),
-            runId: String(r.run_id),
-            triggerId: String(r.trigger_id),
-            triggerReason: String(r.trigger_reason),
-            status: String(r.status),
-            summary: String(r.summary ?? ''),
-            actions: JSON.parse(String(r.actions_json || '[]')),
-            initiatedProposalId: r.initiated_proposal_id ? String(r.initiated_proposal_id) : null,
-            vetoTally: JSON.parse(String(r.veto_tally_json || '{"approve":0,"reject":0}')),
-            startedAtMs: Number(r.started_at_ms),
-            finishedAtMs: r.finished_at_ms ? Number(r.finished_at_ms) : null,
-          })
-          .catch(() => {});
-      }
-
-      // Backfill recent audit_chain blocks in chunks so transient network blips NEVER leave a broken SHA-256 chain on Web
-      const recentAuditRows = storage.polityDb
-        .prepare(
-          `SELECT seq, created_at_ms, event_type, guild_id, old_commit, new_commit, payload_json, prev_hash, entry_hash
-           FROM audit_chain ORDER BY seq DESC LIMIT 250`,
-        )
-        .all() as Array<Record<string, unknown>>;
-      if (recentAuditRows.length > 0) {
-        const blocks = recentAuditRows.reverse().map((b) => ({
-          seq: Number(b.seq),
-          createdAtMs: Number(b.created_at_ms),
-          eventType: String(b.event_type),
-          guildId: b.guild_id ? String(b.guild_id) : null,
-          oldCommit: b.old_commit ? String(b.old_commit) : null,
-          newCommit: b.new_commit ? String(b.new_commit) : null,
-          payload: JSON.parse(String(b.payload_json || '{}')),
-          prevHash: String(b.prev_hash),
-          entryHash: String(b.entry_hash),
-        }));
-        for (let i = 0; i < blocks.length; i += 50) {
-          await options.cloudflare.pushJson('/api/polity/audit-batch', { blocks: blocks.slice(i, i + 50) }).catch(() => {});
-        }
-      }
-
-      // Backfill existing citizen contexts (human + opt-in reference drafts) so Web `/context` always stays consistent
-      const ctxRows = storage.polityDb
-        .prepare(
-          `SELECT user_id, human_text, auto_draft, human_updated_at_ms, auto_updated_at_ms
-           FROM citizen_contexts
-           WHERE guild_id = ? AND (LENGTH(TRIM(human_text)) > 0 OR (deleted_at_ms IS NULL AND LENGTH(TRIM(auto_draft)) > 0))
-           LIMIT 300`,
-        )
-        .all(options.guildId) as Array<Record<string, unknown>>;
-      for (const c of ctxRows) {
-        await options.cloudflare
-          .pushJson('/api/polity/context', {
-            guildId: options.guildId,
-            userId: String(c.user_id),
-            humanText: String(c.human_text ?? ''),
-            autoDraft: String(c.auto_draft ?? ''),
-            maxChars: INITIAL_CONSTITUTION.maxCitizenContextChars,
-            updatedAtMs: Number(c.human_updated_at_ms ?? c.auto_updated_at_ms ?? now),
-          })
-          .catch(() => {});
-      }
-
-      // Prune processed_web_actions older than 30 days (preserving each guild's latest cursor row)
-      if (typeof storage.pruneOldProcessedWebActions === 'function') {
-        storage.pruneOldProcessedWebActions(now - 30 * 24 * 60 * 60_000);
-      }
-    } catch {
-      // Non-fatal telemetry sync error.
-    }
-  }
-
-  // 5. Observer Roster Sync
-  const obsRoleId = options.observerRoleId?.trim();
-  if (obsRoleId && options.discord?.client?.isReady()) {
-    const guild = await options.discord.client.guilds.fetch(options.guildId).catch(() => null);
-    if (guild) {
-      await guild.members.fetch().catch(() => {});
-      const role = guild.roles.cache.get(obsRoleId) ?? (await guild.roles.fetch(obsRoleId).catch(() => null));
-      const userIds = role ? [...role.members.keys()] : [];
-      await options.cloudflare
-        .pushJson('/api/polity/meta', {
-          guildId: options.guildId,
-          key: 'observers',
-          value: { roleId: obsRoleId, userIds },
-          updatedAtMs: now,
-        })
-        .catch(() => {});
-    }
-  }
-}
-
 export function createHostPolityStack(options: {
   readonly repoDir?: string;
-  readonly runtimeRootDir?: string;
-  readonly signingKey?: string | null;
-  readonly ipcClient?: WatchdogIpcClient | null;
+  readonly ipcClient?: WatchdogIpcTransport | null;
   readonly storage?: PolityStorage;
   readonly discord?: DiscordPhysicsGateway | null;
   readonly cloudflare?: CloudflarePhysicsBridge | null;
-  readonly watchdog?: PolityWatchdog | WatchdogIpcClient | null;
   readonly now?: () => number;
 } = {}): {
   readonly runtime: ConstitutionalRuntime;
   readonly storage: PolityStorage;
   readonly ai: PhysicsAiClient;
   readonly cloudflare: CloudflarePhysicsBridge | null;
-  readonly signingKey: string | null;
 } {
   const repoDir = options.repoDir ?? (process.env.POLITY_REPO_DIR?.trim() || REPO_ROOT);
   const ipcClient = options.ipcClient ?? null;
-  // When running under OS-isolated Watchdog IPC, the child slot NEVER loads signing.key!
-  const signingKey = ipcClient ? null : options.signingKey !== undefined ? options.signingKey : loadOrCreateSigningKey();
   const storage = options.storage ?? new PolityStorage();
   const ai = new PhysicsAiClient({ storage });
+  // Route legacy society adapters (arbiter, emotion/desire, multipart chat) into the unified Polity budget & spend ledger.
+  setExternalAiBudgetHook({
+    assertWithinBudget: (meta) => ai.assertExternalBudget(meta.role ?? 'society_ai', meta.provider, meta.model),
+    recordUsage: (meta) =>
+      ai.recordExternalSpend(
+        { guildId: meta.guildId ?? null, domain: 'society', role: meta.role ?? 'society_ai', provider: meta.provider, model: meta.model },
+        {
+          promptTokens: meta.promptTokens,
+          completionTokens: meta.completionTokens,
+          cachedTokens: meta.cachedTokens,
+          estimatedUsd: meta.estimatedUsd,
+        },
+        meta.status,
+      ),
+  });
   const cloudflare =
     options.cloudflare !== undefined
       ? options.cloudflare
-      : process.env.GOVERNANCE_LAW_API_URL && process.env.GOVERNANCE_LAW_API_TOKEN
+      : process.env.GOVERNANCE_LAW_API_TOKEN
         ? new CloudflarePhysicsBridge({
-            baseUrl: process.env.GOVERNANCE_LAW_API_URL,
+            baseUrl: process.env.GOVERNANCE_LAW_API_URL?.trim() || POLITY_CONFIG.web.apiUrl,
             apiToken: process.env.GOVERNANCE_LAW_API_TOKEN,
-            signingKey,
             ipcClient,
             storage,
           })
         : null;
-
-  const watchdog =
-    options.watchdog !== undefined
-      ? options.watchdog
-      : ipcClient
-        ? ipcClient
-        : options.runtimeRootDir && signingKey
-          ? new PolityWatchdog({ repoDir, runtimeRootDir: options.runtimeRootDir, signingKey, entryRelPath: 'host/boot.ts' })
-          : null;
 
   const host: HostRuntimeBridge = {
     repoDir,
@@ -510,7 +89,7 @@ export function createHostPolityStack(options: {
     storage,
     discord: options.discord ?? null,
     cloudflare,
-    watchdog,
+    watchdog: ipcClient,
     auditAppend: (entry) => appendAuditToStorage(storage, entry, cloudflare),
   };
 
@@ -521,8 +100,6 @@ export function createHostPolityStack(options: {
     now: options.now,
   });
 
-  // Bind live read-only inspector so Vexちゃん's `governance` tool directly reads
-  // active manifests and 2B code files (`constitution/**`, `laws/**`).
   registerLivePolityInspector({
     repoDir,
     activeCommit: host.activeCommit,
@@ -533,7 +110,7 @@ export function createHostPolityStack(options: {
     },
   });
 
-  return { runtime, storage, ai, cloudflare, signingKey };
+  return { runtime, storage, ai, cloudflare };
 }
 
 async function main(): Promise<void> {
@@ -542,9 +119,8 @@ async function main(): Promise<void> {
       polityDbPath: ':memory:',
       databaseDbPath: ':memory:',
       archiveDbPath: ':memory:',
-      memoryDbPath: ':memory:',
     });
-    const { runtime } = createHostPolityStack({ storage, discord: null, cloudflare: null, watchdog: null, signingKey: null });
+    const { runtime } = createHostPolityStack({ storage, discord: null, cloudflare: null, ipcClient: null });
     await runtime.reconcileAll();
     const status = runtime.getStatus();
     await runtime.shutdown();
@@ -561,39 +137,57 @@ async function main(): Promise<void> {
 
   const watchdogSock = process.env.POLITY_WATCHDOG_SOCK?.trim();
   const ipcClient = watchdogSock ? new WatchdogIpcClient(watchdogSock) : null;
-  const signingKey = ipcClient ? null : loadOrCreateSigningKey();
+  if (!ipcClient) {
+    console.warn('[host:boot] POLITY_WATCHDOG_SOCK not set; running without privileged Watchdog IPC (use npm run start:watchdog for production).');
+  }
 
   const storage = new PolityStorage();
-  const allowedGuildIds = (process.env.ALLOWED_GUILD_IDS ?? process.env.ALLOWED_GUILDS ?? process.env.DISCORD_GUILD_ID ?? '')
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean);
+  const rawAllowedGuilds =
+    process.env.ALLOWED_GUILD_IDS ??
+    process.env.ALLOWED_GUILDS ??
+    process.env.DISCORD_GUILD_ID ??
+    process.env.POLITY_PRIMARY_GUILD_ID;
+  const allowedGuildIds =
+    rawAllowedGuilds !== undefined
+      ? rawAllowedGuilds
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : [...POLITY_CONFIG.discord.allowedGuildIds];
 
   const discord = new DiscordPhysicsGateway({
     token,
-    clientId: process.env.DISCORD_CLIENT_ID,
+    clientId: process.env.DISCORD_CLIENT_ID?.trim() || POLITY_CONFIG.discord.clientId,
     allowedGuildIds,
-    signingKey,
     ipcClient,
     storage,
   });
 
-  const runtimeRootDir = process.env.POLITY_RUNTIME_ROOT?.trim();
-  const { runtime, cloudflare } = createHostPolityStack({ storage, discord, signingKey, ipcClient, runtimeRootDir });
-
+  const { runtime, cloudflare } = createHostPolityStack({ storage, discord, ipcClient });
   await runtime.reconcileAll();
-  const primaryGuildId = process.env.POLITY_PRIMARY_GUILD_ID?.trim() || allowedGuildIds[0] || '';
-  const observerRoleId = (process.env.POLITY_OBSERVER_ROLE_ID ?? process.env.GOVERNANCE_OBSERVER_ROLE_ID ?? '').trim() || null;
+
+  const primaryGuildId =
+    process.env.POLITY_PRIMARY_GUILD_ID?.trim() || allowedGuildIds[0] || POLITY_CONFIG.discord.primaryGuildId;
+  const observerRoleId =
+    (process.env.POLITY_OBSERVER_ROLE_ID ?? process.env.GOVERNANCE_OBSERVER_ROLE_ID ?? POLITY_CONFIG.discord.observerRoleId).trim() || null;
 
   let webPollTimer: ReturnType<typeof setInterval> | null = null;
   let metaSyncTimer: ReturnType<typeof setInterval> | null = null;
-  let lastWebActionTs = 0;
+  const lastWebActionTsByGuild = new Map<string, number>();
+  const webPollInFlight = new Set<string>();
+  const metaSyncInFlight = new Set<string>();
+  const activeBgTasks = new Set<Promise<unknown>>();
+  let shuttingDown = false;
+
+  const trackBg = (p: Promise<unknown>) => {
+    activeBgTasks.add(p);
+    void p.finally(() => activeBgTasks.delete(p));
+  };
 
   discord.onEvent(async (event) => {
     await runtime.dispatchEvent(event);
     if (event.type === 'ready') {
       const targetGuilds = primaryGuildId ? [primaryGuildId] : [...event.guildIds];
-      // Automatically register/update Discord slash commands ONLY when command schemas actually changed!
       for (const g of targetGuilds) {
         await syncSlashCommandsIfChanged({ guildId: g, discord, runtime, storage })
           .then((r) => {
@@ -603,41 +197,69 @@ async function main(): Promise<void> {
             console.warn(`[host:boot] Slash command sync failed for guild ${g}:`, err instanceof Error ? err.message : String(err));
           });
       }
-      if (!cloudflare?.isConfigured()) return;
-      for (const g of targetGuilds) {
-        await syncWebPortalMetadata({ guildId: g, cloudflare, runtime, storage, discord, observerRoleId });
-      }
-      if (!webPollTimer && targetGuilds.length > 0) {
+      if (!cloudflare?.isConfigured() || targetGuilds.length === 0) return;
+
+      if (!webPollTimer) {
         webPollTimer = setInterval(() => {
+          if (shuttingDown) return;
           for (const g of targetGuilds) {
-            void pollAndDispatchWebActions({
+            if (webPollInFlight.has(g)) continue;
+            webPollInFlight.add(g);
+            const task = pollAndDispatchWebActions({
               guildId: g,
-              sinceMs: lastWebActionTs,
+              sinceMs: lastWebActionTsByGuild.get(g) ?? 0,
               cloudflare,
               storage,
               runtime,
-              signingKey,
-              discord,
-              observerRoleId,
-            }).then((ts) => {
-              lastWebActionTs = Math.max(lastWebActionTs, ts);
-            });
+            })
+              .then((ts) => {
+                lastWebActionTsByGuild.set(g, Math.max(lastWebActionTsByGuild.get(g) ?? 0, ts));
+              })
+              .catch((err) => {
+                console.warn(`[host:boot] Web action poll failed for guild ${g}:`, err instanceof Error ? err.message : String(err));
+              })
+              .finally(() => {
+                webPollInFlight.delete(g);
+              });
+            trackBg(task);
           }
         }, 15_000);
         webPollTimer.unref();
       }
-      if (!metaSyncTimer && targetGuilds.length > 0) {
+      if (!metaSyncTimer) {
         metaSyncTimer = setInterval(() => {
+          if (shuttingDown) return;
           for (const g of targetGuilds) {
-            void syncWebPortalMetadata({ guildId: g, cloudflare, runtime, storage, discord, observerRoleId });
+            if (metaSyncInFlight.has(g)) continue;
+            metaSyncInFlight.add(g);
+            const task = syncWebPortalMetadata({ guildId: g, cloudflare, runtime, storage, discord, observerRoleId })
+              .catch((err) => {
+                console.warn(`[host:boot] Web metadata sync failed for guild ${g}:`, err instanceof Error ? err.message : String(err));
+              })
+              .finally(() => {
+                metaSyncInFlight.delete(g);
+              });
+            trackBg(task);
           }
         }, 10 * 60_000);
         metaSyncTimer.unref();
       }
+
+      for (const g of targetGuilds) {
+        if (metaSyncInFlight.has(g)) continue;
+        metaSyncInFlight.add(g);
+        const initTask = syncWebPortalMetadata({ guildId: g, cloudflare, runtime, storage, discord, observerRoleId })
+          .catch((err) => {
+            console.warn(`[host:boot] Initial Web metadata sync failed for guild ${g}:`, err instanceof Error ? err.message : String(err));
+          })
+          .finally(() => {
+            metaSyncInFlight.delete(g);
+          });
+        trackBg(initTask);
+      }
     }
   });
 
-  let shuttingDown = false;
   const shutdown = async (signal: string, exitCode = 0) => {
     if (shuttingDown) return;
     shuttingDown = true;
@@ -645,6 +267,15 @@ async function main(): Promise<void> {
     if (webPollTimer) clearInterval(webPollTimer);
     if (metaSyncTimer) clearInterval(metaSyncTimer);
     await runtime.shutdown().catch(() => {});
+    if (activeBgTasks.size > 0) {
+      await Promise.race([
+        Promise.allSettled([...activeBgTasks]),
+        new Promise<void>((resolveWait) => {
+          const t = setTimeout(resolveWait, 4_000);
+          t.unref?.();
+        }),
+      ]);
+    }
     await cloudflare?.flush(5_000).catch(() => {});
     await discord.disconnect().catch(() => {});
     storage.close();
@@ -656,7 +287,10 @@ async function main(): Promise<void> {
     const detail = reason instanceof Error ? reason.stack ?? reason.message : String(reason);
     console.error('[host:boot] Unhandled promise rejection:', detail);
     try {
-      appendAuditToStorage(storage, { eventType: 'unhandled_rejection', payload: { detail: detail.slice(0, 400) } }, cloudflare);
+      const publicMsg = (reason instanceof Error ? `${reason.name}: ${reason.message}` : String(reason))
+        .replace(/\s+/g, ' ')
+        .slice(0, 160);
+      appendAuditToStorage(storage, { eventType: 'unhandled_rejection', payload: { detail: publicMsg } }, cloudflare);
     } catch {
       // ignore audit failure during error handler
     }
@@ -669,7 +303,7 @@ async function main(): Promise<void> {
   await discord.connect();
   runtime.startSchedules();
   console.log(
-    `[host:boot] Sakana Polity OS online (constitution ${INITIAL_CONSTITUTION.version}, domains=${runtime.getStatus().loadedDomains.length}, isolatedIpc=${Boolean(ipcClient)})`,
+    `[host:boot] Sakana Polity OS online (constitution ${INITIAL_CONSTITUTION.version}, domains=${runtime.getStatus().loadedDomains.length}, ipcConnected=${Boolean(ipcClient)})`,
   );
 }
 

@@ -12,10 +12,14 @@ export interface PlannerOutput {
   readonly amendmentPlans: AmendmentPlan[];
 }
 
+const MAX_PLANNER_TURNS = 24;
+
 /**
- * Step 2: Periodic Governance Planner & Admin Executor (`laws/governance/planner.ts`).
- * Investigates the entire guild & {C(u)} in one batch, executes reversible server admin
- * operations, and emits the full list of code amendments to process in Step 3.
+ * Step 2: Uniform Governance Planner & Admin Executor (`laws/governance/planner.ts`).
+ * Every single loop runs the exact same simple process:
+ *   1. Inspect guild state, history, citizen will {C(u)}, and live code.
+ *   2. Execute all needed reversible Discord operations.
+ *   3. Queue all needed code amendments for Step 3, then finish.
  */
 export async function runGovernancePlanner(
   ctx: LawExecutionContext,
@@ -36,28 +40,29 @@ export async function runGovernancePlanner(
 
   const executeTool = createPlannerToolExecutor({ ctx, storage, guildId, guild, reason, actions, amendmentPlans });
 
+  const articlesSummary = INITIAL_CONSTITUTION.articles.map((a) => `第${a.number}条(${a.title})`).join(' / ');
   const messages: AiMessage[] = [
     {
       role: 'system',
       content: [
         UNTRUSTED_DATA_SYSTEM_RULE,
         'あなたは Sakana Polity OS の定期統治エージェント（laws/governance/planner）です。',
-        '定期的に起動され、サーバー全体の現実と市民コンテキスト {C(u)} を俯瞰調査し、「今やるべきこと」をこの1サイクルで一気にすべて実行・計画します。',
-        '原則:',
-        '1. 現行憲法・法・警察条件・Web UI・Bot実装は必ず read_code / list_repo_files で実コード（constitution/**, laws/**, worker/src/polity/**, src/**）を確認する。',
-        '2. まず inspect_state と browse_will_tree / search_will で民意・警察の誤検知実績・過去の却下/Observer拒否履歴を確認し、同じ失敗を避ける。',
-        '3. 改正区分を理解して queue_amendment を使う: Tier 1（一般 laws/**・src/**）、Tier 2（24h事前拒否窓: laws/police/**・worker/src/polity/**・*/api.ts・境界/権限ファイル）、Tier 3（憲法改正: constitution/** は閉包検査＋違憲審査＋市民開票 Score>0＋24h投票窓＋Observer明示的過半数が必要。本当に憲法パラメータや権限表を変えるべき明確な民意があるときのみ発議する）。ルールを追加・変更する前は analyze_archive_pattern で過去ログへの誤爆有無を確かめる。',
-        '4. 必要なチャンネル整理・案内・一般ロール調整があればその場で実行する（過剰干渉や不要な告知は避ける。特に市民コンテキスト登録者 activeCitizensCount が 0 人の段階では、手動指示がない限り新規チャンネル作成や規制ルール追加を控えて調査・整備に留める）。',
-        '5. すべて終えたら必ず finish_cycle(summary) を呼ぶ。',
+        'どのループでも毎回同じ手順で、サーバーの現状・歴史・全市民コンテキスト {C(u)}・現行コードを確認し、今やるべき運営と法整備をこの 1 ループですべて実行・登録します。',
+        `憲法条文（constitution/charter.ts）: ${articlesSummary}`,
+        '手順:',
+        '1. inspect_state・browse_will_tree・search_will・read_code で現状・民意・警察実績・過去の却下/拒否履歴・現行コードを確認する。',
+        '2. 必要なチャンネル整理・案内・一般ロール調整はその場で実行する（すべて Observer 拒否権で自動取消可能な可逆操作のみ）。',
+        '3. 必要なコード改正・ルール整備・不要ルール廃止はすべて queue_amendment で登録する（連動する同一 Tier の変更は 1 件にまとめ、Tier や論点が異なるものは別々に登録。警察ルール追加・変更の前は analyze_archive_pattern で過去ログ誤爆を実測する）。',
+        '4. 終えたら finish_cycle(summary) を呼ぶ。',
       ].join('\n'),
     },
     {
       role: 'user',
-      content: `定期統治サイクルを実行します。起動理由: ${reason}\nサーバー全体を調査し、やるべき運営措置の実行と必要な法改正（queue_amendment）をすべて完了して finish_cycle を呼んでください。`,
+      content: `定期統治ループを実行します。理由: ${reason}\n現状を確認し、今やるべき運営措置と必要なコード改正（queue_amendment）をすべて完了して finish_cycle を呼んでください。`,
     },
   ];
 
-  for (let step = 0; step < 10; step++) {
+  for (let step = 0; step < MAX_PLANNER_TURNS; step++) {
     const aiRes = await ctx.host.canonicalAi({
       spec: INITIAL_CONSTITUTION.canonicalLawModel,
       tools: PLANNER_TOOLS,
@@ -65,13 +70,13 @@ export async function runGovernancePlanner(
       guildId,
       domain: 'governance',
       role: 'periodic_governance_planner',
-      maxOutputTokens: 4000,
+      maxOutputTokens: 4500,
       messages,
     });
 
     const toolCalls = aiRes.toolCalls ?? [];
     if (toolCalls.length === 0) {
-      if (aiRes.text?.trim()) summary = aiRes.text.trim().slice(0, 600);
+      if (aiRes.text?.trim()) summary = aiRes.text.trim().slice(0, 800);
       break;
     }
 
@@ -91,13 +96,20 @@ export async function runGovernancePlanner(
         args = {};
       }
       if (tc.function.name === 'finish_cycle') {
-        summary = String(args.summary ?? summary).slice(0, 600);
+        summary = String(args.summary ?? summary).slice(0, 800);
         finished = true;
         messages.push({ role: 'tool', tool_call_id: tc.id, name: tc.function.name, content: '{"ok":true}' });
         break;
       }
-      const out = await executeTool(tc.function.name, args);
-      messages.push({ role: 'tool', tool_call_id: tc.id, name: tc.function.name, content: out.slice(0, 6500) });
+      let out: string;
+      try {
+        out = await executeTool(tc.function.name, args);
+      } catch (toolErr) {
+        const msg = toolErr instanceof Error ? toolErr.message : String(toolErr);
+        actions.push({ tool: tc.function.name, ok: false, detail: `ツール実行エラー: ${msg.slice(0, 180)}`, atMs: ctx.now() });
+        out = JSON.stringify({ ok: false, error: msg.slice(0, 300) });
+      }
+      messages.push({ role: 'tool', tool_call_id: tc.id, name: tc.function.name, content: out.slice(0, 8500) });
     }
     if (finished) break;
   }

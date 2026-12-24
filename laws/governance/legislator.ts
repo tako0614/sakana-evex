@@ -12,23 +12,14 @@ import {
 import type { DemocracyLawApi } from '../democracy/api.js';
 import type { AmendmentPlan } from './api.js';
 
-export const DEFAULT_FULL_VERIFY_COMMAND: SandboxVerifyCommand = {
-  cmd: 'bash',
-  args: [
-    '-lc',
-    './node_modules/.bin/tsc -p tsconfig.json --noEmit && (test ! -f worker/tsconfig.json || ./node_modules/.bin/tsc -p worker/tsconfig.json --noEmit) && node --import ./node_modules/tsx/dist/loader.mjs host/boot.ts --health-check && node --import ./node_modules/tsx/dist/loader.mjs tests/check-constitution-and-watchdog.mjs',
-  ],
-  timeoutMs: 180_000,
-};
-
-const MAX_LEGISLATOR_TURNS = 20;
+const MAX_LEGISLATOR_TURNS = 24;
 
 const LEGISLATOR_TOOLS: readonly AiToolDefinition[] = [
   {
     type: 'function',
     function: {
       name: 'list_files',
-      description: '隔離開発環境内のファイル一覧を取得する（"constitution", "laws", "worker/src/polity", "src", "tests", "." 等。host/**・秘密ファイルは除外）。',
+      description: '隔離開発環境内のファイル一覧を取得する（"constitution", "laws", "worker/src/polity", "tests", "." 等。host/**・秘密ファイルは除外）。',
       parameters: { type: 'object', properties: { dir: { type: 'string' } } },
     },
   },
@@ -80,7 +71,7 @@ const LEGISLATOR_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'edit_file',
-      description: 'constitution/・laws/・worker/src/polity/・src/・tests/ の既存ファイルを正確に部分置換する（複数箇所に一致した場合はエラーで教えてくれる。全置換したいときのみ replaceAll: true）。',
+      description: 'constitution/・laws/・worker/src/polity/・tests/ の既存ファイルを正確に部分置換する（複数箇所に一致した場合はエラーで教えてくれる。全置換したいときのみ replaceAll: true）。',
       parameters: {
         type: 'object',
         properties: {
@@ -97,7 +88,7 @@ const LEGISLATOR_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'write_file',
-      description: 'constitution/・laws/・worker/src/polity/・src/・tests/ にファイルを新規作成または上書きする（host/**・.env・wrangler.jsonc は物理禁止）。新規回帰テストを tests/ に書くことも可能。',
+      description: 'constitution/・laws/・worker/src/polity/・tests/ にファイルを新規作成または上書きする（host/**・.env・wrangler.jsonc は物理禁止）。新規回帰テストを tests/ に書くことも可能。',
       parameters: {
         type: 'object',
         properties: { path: { type: 'string' }, content: { type: 'string' } },
@@ -109,7 +100,7 @@ const LEGISLATOR_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'delete_file',
-      description: '不要になったファイルを laws/・src/・tests/ から削除する（constitution/・host/・設定ファイルは削除不可）。',
+      description: '不要になったファイルを laws/・tests/ から削除する（constitution/・host/・設定ファイルは削除不可）。',
       parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] },
     },
   },
@@ -125,7 +116,7 @@ const LEGISLATOR_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'run_check',
-      description: '秘密情報を完全に遮断した隔離開発環境で個別チェックまたはスマート全体検証を実行する（typecheck / typecheck_worker / health_check / closure_check / security_scan / test_constitution / test_security / test_democracy / test_e2e / test_complete / test_gaps / test_lawsite / test_wiki / test_agent / full_verify）。',
+      description: '秘密情報を完全に遮断した隔離開発環境で個別チェックまたはスマート全体検証を実行する（typecheck / typecheck_worker / health_check / closure_check / security_scan / test_constitution / test_security / test_democracy / test_e2e / test_complete / test_gaps / test_lawsite / test_agent / full_verify）。',
       parameters: {
         type: 'object',
         properties: {
@@ -188,9 +179,9 @@ export interface DraftedSandboxPatch {
 /**
  * Isolated Sandbox Coding Agent (`laws/governance/legislator.ts`).
  * Works inside a dedicated secret-stripped Git worktree dev environment (`host/watchdog/dev-env.ts`),
- * supporting full-repo amendments across Tier 1 (`laws/**`, `src/**`), Tier 2 (`laws/police/**`,
- * `worker/src/polity/**`, `api.ts`), and Tier 3 (`constitution/**`) with TDD, diff review, and
- * adaptive full verification before proposal submission.
+ * supporting full-repo amendments across Tier 1 (`laws/**`), Tier 2 (`laws/police/**`,
+ * `worker/src/polity/**`, `api.ts`), and Tier 3 (`constitution/**`) with TDD, diff review,
+ * and adaptive full verification before proposal submission.
  */
 export async function draftPatchInSandbox(
   ctx: LawExecutionContext,
@@ -236,11 +227,12 @@ export async function draftPatchInSandbox(
         content: [
           UNTRUSTED_DATA_SYSTEM_RULE,
           'あなたは Sakana Polity OS の隔離開発環境（Sandbox Dev Environment）内で動く熟練エンジニア兼立法起草機関です。',
-          '憲法（constitution/**）・法（laws/**）・Web UI（worker/src/polity/**）・Bot実装（src/**）・テスト（tests/**）のすべてを実行可能コードとして一元的に開発・改正できます（host/**・.env・wrangler.jsonc は物理禁止）。',
+          '憲法（constitution/**）・法および社会実装（laws/**）・Web UI（worker/src/polity/**）・テスト（tests/**）のすべてを実行可能コードとして一元的に開発・改正できます（host/**・.env・wrangler.jsonc は物理禁止）。',
           '開発プロセス（厳守）:',
           '1. 編集前に対象コードと関連テストを read_file / search_code で十分に理解する。',
           '2. 市民の条件（例：「雑談は自由、質問chだけ保護」等）を丁寧に満たす、最小限でクリーンな TypeScript 実装を書く。',
-          '   - `constitution/**` を変える Tier 3 改正では「閉包制約（node:* と同階層の ./* のみ import 可）」を絶対厳守する。',
+          '   - `constitution/**` を変える Tier 3 改正では「閉包制約（node:* と同階層の ./* のみ import 可）」を絶対厳守し、条文・重要定数を変えた場合は `constitution/CONSTITUTION.md` も同時に更新する。',
+          '   - `laws/<domain>/**` のルールやユーザー向け仕様を変えた場合は、同ドメインの `LAW.md` も同一パッチ内で最新化し、コードと解説の乖離を防ぐ。',
           '   - `worker/src/polity/**` を変えるときはインライン `style="` を一切使わず厳格 CSP を守る。',
           '   - 静的セキュリティ検査で `child_process`・`eval`・秘密環境変数参照・Bidi制御文字は即拒否される。',
           '3. ロジックを追加・変更したら、関連テストを更新するか `tests/` に簡潔な検証テストを書いて `run_test_file` / `run_check` で TDD 確認する。',

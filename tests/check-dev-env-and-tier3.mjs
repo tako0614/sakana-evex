@@ -14,6 +14,7 @@ import { PolityStorage } from '../host/physics/storage.ts';
 import { planSmartVerifyChecks } from '../host/watchdog/dev-env.ts';
 import { runIsolatedConstitutionalGate } from '../host/watchdog/gate.ts';
 import { PolityWatchdog } from '../host/watchdog/index.ts';
+import { createInProcessWatchdogIpc } from '../host/watchdog/ipc.ts';
 import { ProposalSandboxSession } from '../host/watchdog/sandbox.ts';
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
@@ -55,12 +56,12 @@ async function main() {
     cpSync(join(REPO_ROOT, 'constitution'), join(repoDir, 'constitution'), { recursive: true });
     mkdirSync(join(repoDir, 'host'), { recursive: true });
     mkdirSync(join(repoDir, 'laws/society/demo'), { recursive: true });
-    mkdirSync(join(repoDir, 'src/vex'), { recursive: true });
+    mkdirSync(join(repoDir, 'laws/society/vex-bot/vex'), { recursive: true });
     mkdirSync(join(repoDir, 'worker/src/polity'), { recursive: true });
     mkdirSync(join(repoDir, 'tests'), { recursive: true });
     writeFileSync(join(repoDir, 'host/boot.ts'), 'export const hostOnly = true;\n');
     writeFileSync(join(repoDir, 'laws/society/demo/index.ts'), 'export const alpha = 1;\nexport const beta = 1;\n');
-    writeFileSync(join(repoDir, 'src/vex/helper.ts'), 'export const helperVersion = 1;\n');
+    writeFileSync(join(repoDir, 'laws/society/vex-bot/vex/helper.ts'), 'export const helperVersion = 1;\n');
     writeFileSync(join(repoDir, 'worker/src/polity/views.ts'), 'export const view = "ok";\n');
     writeFileSync(join(repoDir, 'worker/wrangler.jsonc'), '{"name":"secret"}\n');
     writeFileSync(join(repoDir, '.gitignore'), 'node_modules/\n');
@@ -76,7 +77,7 @@ async function main() {
       const info = session.describeDevEnv();
       assert.equal(info.secretIsolation, true);
       assert.ok(info.editableRoots.includes('constitution/'));
-      assert.ok(info.editableRoots.includes('src/'));
+      assert.ok(info.editableRoots.includes('laws/'));
       assert.ok(info.forbiddenRoots.includes('host/'));
       assert.ok(info.forbiddenRoots.includes('worker/wrangler.jsonc'));
 
@@ -158,8 +159,8 @@ async function main() {
 
     const policePlan = planSmartVerifyChecks(REPO_ROOT, ['laws/police/rules.ts']);
     assert.ok(policePlan.namedChecks.includes('test_democracy'));
-    assert.equal(classifyAmendmentTier(['src/agent/boundary.ts'], INITIAL_CONSTITUTION), 'restricted');
-    assert.equal(classifyAmendmentTier(['src/vex/helper.ts'], INITIAL_CONSTITUTION), 'ordinary');
+    assert.equal(classifyAmendmentTier(['laws/society/vex-bot/agent/boundary.ts'], INITIAL_CONSTITUTION), 'restricted');
+    assert.equal(classifyAmendmentTier(['laws/society/vex-bot/vex/helper.ts'], INITIAL_CONSTITUTION), 'ordinary');
     assert.equal(classifyAmendmentTier(['worker/wrangler.jsonc'], INITIAL_CONSTITUTION), 'forbidden');
     console.log('[PASS] 2. Smart adaptive verification matrix & full-repo Tier classification verified');
 
@@ -180,7 +181,13 @@ async function main() {
       polityDbPath: join(tmpRoot, 'polity.sqlite'),
       databaseDbPath: join(tmpRoot, 'database.sqlite'),
       archiveDbPath: join(tmpRoot, 'archive.sqlite'),
-      memoryDbPath: join(tmpRoot, 'memory.sqlite'),
+    });
+    const ipcClient = createInProcessWatchdogIpc({
+      watchdog,
+      signingKey: SIGNING_KEY,
+      observerRoleId: OBSERVER_ROLE,
+      roleFetcher: async () => [OBSERVER_ROLE],
+      now: () => mockNow,
     });
 
     const { runtime } = createHostPolityStack({
@@ -188,8 +195,7 @@ async function main() {
       storage,
       discord: null,
       cloudflare: null,
-      watchdog,
-      signingKey: SIGNING_KEY,
+      ipcClient,
       now: () => mockNow,
     });
     await runtime.reconcileAll();
@@ -337,7 +343,7 @@ async function main() {
         return {
           provider: 'openai',
           model: INITIAL_CONSTITUTION.canonicalLawModel.model,
-          text: JSON.stringify({ scores: ids.map((id) => ({ userId: id, score: 2, reason: '枠の拡張に賛成' })) }),
+          text: JSON.stringify({ votes: ids.map((id) => ({ userId: id, relevant: true, approvalPct: 100, reason: '枠の拡張に賛成' })) }),
           toolCalls: [],
           finishReason: 'stop',
           usage: { promptTokens: 80, completionTokens: 30, cachedTokens: 0, estimatedUsd: 0.0001 },
@@ -408,19 +414,21 @@ async function main() {
           socialBallot: {
             totalActiveCitizens: 2,
             evaluatedCitizens: 2,
-            netScore: -2,
+            approvalRatePct: 10,
             supportCount: 0,
             opposeCount: 2,
-            neutralCount: 0,
+            abstainCount: 0,
+            relevantWeight: 2,
+            weightedMargin: -80,
           },
         },
       },
       signingKey: SIGNING_KEY,
     });
-    assert.equal(blockedByBallot.approved, false, 'H_old MUST block Tier 3 when citizen ballot netScore <= 0 even with Observer approval!');
+    assert.equal(blockedByBallot.approved, false, 'H_old MUST block Tier 3 when citizen ballot approval <= 50% even with Observer approval!');
 
-    // Advance 25h + record signed Observer approval -> Watchdog enacts Tier 3 Constitutional Amendment onto Slot B!
-    storage.appendSignedHumanAction(obsApproveVote);
+    // Advance 25h + verify signed Observer approval via Watchdog IPC -> Watchdog enacts Tier 3 Constitutional Amendment onto Slot B!
+    await ipcClient.call('verify_web_action', { action: obsApproveVote });
     mockNow += 25 * 3600 * 1000;
     const outcome = await gov.publishAndAdvanceProposal(propId);
     assert.equal(outcome.enacted, true, `Tier 3 enactment failed: ${outcome.reason}`);

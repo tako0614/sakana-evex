@@ -12,10 +12,9 @@ import {
   type Message,
   type RESTPostAPIChatInputApplicationCommandsJSONBody,
 } from 'discord.js';
-import type { WatchdogIpcClient } from '../watchdog/ipc.js';
-import { signHumanAction } from './signing.js';
+import type { WatchdogIpcTransport } from '../watchdog/ipc.js';
 import type { PolityStorage } from './storage.js';
-import type { HumanActionKind, HumanActionPayload, PhysicalEvent, PhysicalMessageSnapshot, SignedHumanAction } from './types.js';
+import type { HumanActionPayload, PhysicalEvent, PhysicalMessageSnapshot, SignedHumanAction } from './types.js';
 
 export type PhysicalEventListener = (event: PhysicalEvent) => Promise<void> | void;
 
@@ -23,9 +22,7 @@ export interface DiscordPhysicsOptions {
   readonly token: string;
   readonly clientId?: string;
   readonly allowedGuildIds: readonly string[];
-  /** Present ONLY in standalone/test mode. Omitted in OS-isolated production where Watchdog IPC owns signing.key. */
-  readonly signingKey?: string | null;
-  readonly ipcClient?: WatchdogIpcClient | null;
+  readonly ipcClient?: WatchdogIpcTransport | null;
   readonly storage: PolityStorage;
 }
 
@@ -63,50 +60,39 @@ function extractActionPayload(
   interaction: Interaction,
   roleIds: readonly string[],
 ): HumanActionPayload | null {
-  if (!interaction.isButton() && !interaction.isModalSubmit()) return null;
+  if (!interaction.isModalSubmit()) return null;
   const id = interaction.customId;
   const guildId = interaction.guildId;
   if (!guildId) return null;
 
-  let kind: HumanActionKind | null = null;
-  let targetId = '';
-  const data: Record<string, unknown> = {};
+  if (!id.startsWith('polity:context:modal:')) return null;
+  const targetGuildFromId = id.slice('polity:context:modal:'.length);
+  if (targetGuildFromId !== guildId) return null;
 
-  if (id.startsWith('polity:vote:approve:')) {
-    kind = 'observer_vote_approve';
-    targetId = id.slice('polity:vote:approve:'.length);
-  } else if (id.startsWith('polity:vote:reject:')) {
-    kind = 'observer_vote_reject';
-    targetId = id.slice('polity:vote:reject:'.length);
-  } else if (id.startsWith('polity:vote:rollback:')) {
-    kind = 'observer_rollback';
-    targetId = id.slice('polity:vote:rollback:'.length);
-  } else if (id.startsWith('polity:context:modal:') && interaction.isModalSubmit()) {
-    kind = 'citizen_context_edit';
-    targetId = interaction.user.id;
-    data.text = interaction.fields.getTextInputValue('context_text');
+  let text = '';
+  try {
+    text = interaction.fields.getTextInputValue('context_text');
+  } catch {
+    return null;
   }
-
-  if (!kind || !targetId) return null;
+  const isDelete = text.trim().length === 0;
   return {
     actionId: `discord:${interaction.id}:${randomUUID().slice(0, 8)}`,
-    kind,
+    kind: isDelete ? 'citizen_context_delete' : 'citizen_context_edit',
     guildId,
     actorUserId: interaction.user.id,
     actorRoleIds: roleIds,
-    targetId,
+    targetId: interaction.user.id,
     source: 'discord',
     timestampMs: Date.now(),
-    data,
+    data: isDelete ? {} : { text },
   };
 }
 
 export class DiscordPhysicsGateway {
   readonly client: Client;
   private readonly allowedGuilds: ReadonlySet<string>;
-  private readonly signingKey: string | null;
-  private readonly ipcClient: WatchdogIpcClient | null;
-  private readonly storage: PolityStorage;
+  private readonly ipcClient: WatchdogIpcTransport | null;
   private readonly token: string;
   private readonly clientId: string | undefined;
   private listener: PhysicalEventListener | null = null;
@@ -115,9 +101,7 @@ export class DiscordPhysicsGateway {
     this.token = options.token;
     this.clientId = options.clientId;
     this.allowedGuilds = new Set(options.allowedGuildIds.map((id) => id.trim()).filter(Boolean));
-    this.signingKey = options.signingKey ?? null;
     this.ipcClient = options.ipcClient ?? null;
-    this.storage = options.storage;
 
     this.client = new Client({
       intents: [
@@ -155,25 +139,13 @@ export class DiscordPhysicsGateway {
 
   private async sealHumanInteraction(interaction: Interaction, roleIds: readonly string[]): Promise<SignedHumanAction | undefined> {
     const payload = extractActionPayload(interaction, roleIds);
-    if (!payload) return undefined;
-
-    // OS-isolated production path: delegate sealing to privileged Watchdog IPC,
-    // which independently verifies Discord GuildMember roles via Discord REST API!
-    if (this.ipcClient) {
-      try {
-        return await this.ipcClient.call<SignedHumanAction>('seal_discord_action', payload as unknown as Record<string, unknown>);
-      } catch (error) {
-        console.error('[physics:discord] Watchdog IPC seal_discord_action failed:', error);
-        return undefined;
-      }
+    if (!payload || !this.ipcClient) return undefined;
+    try {
+      return await this.ipcClient.call<SignedHumanAction>('seal_discord_action', payload as unknown as Record<string, unknown>);
+    } catch (error) {
+      console.error('[physics:discord] Watchdog IPC seal_discord_action failed:', error);
+      return undefined;
     }
-
-    if (this.signingKey) {
-      const signed = signHumanAction(payload, this.signingKey);
-      this.storage.appendSignedHumanAction(signed);
-      return signed;
-    }
-    return undefined;
   }
 
   private bindRawEvents(): void {
@@ -296,24 +268,61 @@ export class DiscordPhysicsGateway {
       });
     });
 
+    this.client.on(Events.GuildMemberRemove, (member) => {
+      if (!this.isAllowedGuild(member.guild.id)) return;
+      this.emit({
+        type: 'guildMemberRemove',
+        guildId: member.guild.id,
+        userId: member.id,
+        isBot: Boolean(member.user?.bot),
+        raw: member,
+      });
+    });
+
+    this.client.on(Events.ChannelUpdate, (_oldCh, newCh) => {
+      if (!('guildId' in newCh) || !newCh.guildId || !this.isAllowedGuild(newCh.guildId)) return;
+      this.emit({
+        type: 'channelUpdate',
+        guildId: newCh.guildId,
+        channelId: newCh.id,
+        raw: newCh,
+      });
+    });
+
+    this.client.on(Events.ChannelDelete, (ch) => {
+      if (!('guildId' in ch) || !ch.guildId || !this.isAllowedGuild(ch.guildId)) return;
+      this.emit({
+        type: 'channelDelete',
+        guildId: ch.guildId,
+        channelId: ch.id,
+        raw: ch,
+      });
+    });
+
     this.client.on(Events.InteractionCreate, async (interaction) => {
       if (interaction.guildId && !this.isAllowedGuild(interaction.guildId)) return;
       const roleIds = extractRoleIds(interaction);
-      const signedAction = await this.sealHumanInteraction(interaction, roleIds);
       const kind = interaction.isChatInputCommand()
         ? 'command'
         : interaction.isAutocomplete()
           ? 'autocomplete'
           : interaction.isButton()
             ? 'button'
-            : interaction.isStringSelectMenu()
+            : interaction.isAnySelectMenu()
               ? 'select'
-              : 'modal';
+              : interaction.isModalSubmit()
+                ? 'modal'
+                : 'command';
       const nameOrId = interaction.isChatInputCommand() || interaction.isAutocomplete()
         ? interaction.commandName
         : 'customId' in interaction
           ? interaction.customId
           : '';
+
+      // Seal citizen context modal asynchronously so Discord's 3-second ack deadline is never blocked on IPC.
+      if (kind === 'modal') {
+        void this.sealHumanInteraction(interaction, roleIds).catch(() => {});
+      }
 
       this.emit({
         type: 'interaction',
@@ -322,7 +331,6 @@ export class DiscordPhysicsGateway {
         roleIds,
         kind,
         nameOrId,
-        signedAction,
         raw: interaction,
       });
     });

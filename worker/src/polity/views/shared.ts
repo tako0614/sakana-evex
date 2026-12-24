@@ -1,4 +1,7 @@
+import { isProposalActive } from '../../../../constitution/proposal-state.ts';
 import { esc } from '../security.ts';
+
+export { isProposalActive };
 
 /**
  * Shared Polity View Row Contracts, Badges, Diff Renderer & Workspace Tree (`worker/src/polity/views/shared.ts`).
@@ -89,9 +92,9 @@ export interface AuditRow {
 
 export interface CitizenEvalRow {
   readonly proposal_id: string;
+  /** Approval percentage in [0, 100], or < 0 when irrelevant (abstention). */
   readonly score: number;
   readonly reason: string;
-  readonly overridden_by_human: number;
   readonly updated_at_ms: number;
   readonly proposal_title?: string;
 }
@@ -112,25 +115,6 @@ export interface ExecutiveRunRow {
 export interface WorkspaceTreeData {
   readonly files: readonly CodeFileSummary[];
   readonly docs: readonly ChronicleSummary[];
-}
-
-const CLOSED_STATUSES = new Set([
-  'enacted',
-  'finalized',
-  'rejected',
-  'rolled_back',
-  'boot_rollback',
-  'ballot_rejected',
-  'court_rejected',
-  'sandbox_failed',
-  'forbidden',
-  'stale_conflict',
-  'expired',
-  'failed',
-]);
-
-export function isProposalActive(status: string): boolean {
-  return !CLOSED_STATUSES.has(String(status || '').toLowerCase());
 }
 
 export function tierLabel(tier: string): string {
@@ -159,15 +143,19 @@ export function statusPill(status: string): string {
   if (s === 'forbidden') return '<span class="pill pill-danger">物理層変更禁止</span>';
   if (s === 'rejected' || s === 'failed') return '<span class="pill pill-danger">却下</span>';
   if (s === 'rolled_back' || s === 'boot_rollback') return '<span class="pill pill-warn">ロールバック</span>';
+  if (s === 'rollback_conflict') return '<span class="pill pill-danger">ロールバック競合（要確認）</span>';
   if (s === 'expired') return '<span class="pill">期限終了</span>';
   return `<span class="pill pill-accent">${esc(status || '審査中')}</span>`;
 }
 
-export function scorePill(score: number): string {
-  const label = `${score > 0 ? '+' : ''}${score}`;
-  if (score > 0) return `<span class="pill pill-ok mono">${label}</span>`;
-  if (score < 0) return `<span class="pill pill-danger mono">${label}</span>`;
-  return `<span class="pill mono">${label}</span>`;
+export function approvalPill(approvalPct: number | null): string {
+  if (approvalPct === null || !Number.isFinite(approvalPct) || approvalPct < 0) {
+    return '<span class="pill">無関係（棄権）</span>';
+  }
+  const pct = Math.round(Math.max(0, Math.min(100, approvalPct)) * 10) / 10;
+  if (pct > 50) return `<span class="pill pill-ok num">賛成 ${pct}%</span>`;
+  if (pct < 50) return `<span class="pill pill-danger num">賛成 ${pct}%</span>`;
+  return '<span class="pill num">中立 50%</span>';
 }
 
 export function docKindLabel(kind: string): string {
@@ -273,7 +261,47 @@ export function renderUnifiedTreeHtml(
       })
       .join('');
 
+  const renderNestedLawTree = (items: readonly CodeFileSummary[]): string => {
+    if (items.length === 0) return '<span class="faint">同期待機中</span>';
+    const rootFiles: CodeFileSummary[] = [];
+    const groups = new Map<string, CodeFileSummary[]>();
+    for (const f of items) {
+      const rel = f.path.startsWith('laws/') ? f.path.slice(5) : f.path;
+      const parts = rel.split('/');
+      if (parts.length === 1) {
+        rootFiles.push(f);
+        continue;
+      }
+      const groupKey = parts[0] === 'society' && parts.length >= 3 ? `society/${parts[1]}/` : `${parts[0]}/`;
+      const list = groups.get(groupKey) ?? [];
+      list.push(f);
+      groups.set(groupKey, list);
+    }
+    const groupHtml = [...groups.entries()]
+      .sort((a, b) => a[0].localeCompare(b[0]))
+      .map(([prefix, list]) => {
+        const fullPrefix = `laws/${prefix}`;
+        const isGroupOpen = active.kind === 'blob' && active.path.startsWith(fullPrefix);
+        return `<details class="tree-folder"${isGroupOpen ? ' open' : ''}>
+          <summary><span>${esc(prefix)}</span><span class="faint num">${list.length}</span></summary>
+          <div class="tree-children">${renderFileLinks(list, fullPrefix)}</div>
+        </details>`;
+      })
+      .join('');
+    return `${renderFileLinks(rootFiles, 'laws/')}${groupHtml}`;
+  };
+
+  const hasPoliceRules = tree.files.some((f) => f.path === 'laws/police/rules.ts');
+  const hasCharter = tree.files.some((f) => f.path === 'constitution/charter.ts');
+
   return `
+    <div class="tree-section">
+      ${hasCharter ? `<a class="tree-root-link${active.kind === 'blob' && active.path === 'constitution/charter.ts' ? ' active' : ''}" href="${base}/blob/constitution/charter.ts"><span>現行憲法</span><span class="faint">charter</span></a>` : ''}
+      ${hasPoliceRules ? `<a class="tree-root-link${active.kind === 'blob' && active.path === 'laws/police/rules.ts' ? ' active' : ''}" href="${base}/blob/laws/police/rules.ts"><span>警察・禁止条件</span><span class="faint">rules</span></a>` : ''}
+      <a class="tree-root-link" href="${base}/changes"><span>改正案・投票</span></a>
+      <a class="tree-root-link" href="${base}/context"><span>自分の民意枠</span></a>
+    </div>
+
     <div class="tree-section">
       <details class="tree-folder"${openConstitution ? ' open' : ''}>
         <summary><span>constitution/</span><span class="faint num">${constitutionFiles.length}</span></summary>
@@ -284,7 +312,7 @@ export function renderUnifiedTreeHtml(
     <div class="tree-section">
       <details class="tree-folder"${openLaws ? ' open' : ''}>
         <summary><span>laws/</span><span class="faint num">${lawFiles.length}</span></summary>
-        <div class="tree-children">${renderFileLinks(lawFiles, 'laws/') || '<span class="faint">同期待機中</span>'}</div>
+        <div class="tree-children">${renderNestedLawTree(lawFiles)}</div>
       </details>
     </div>
 

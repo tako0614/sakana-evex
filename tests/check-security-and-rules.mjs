@@ -19,8 +19,8 @@ import {
 import { PolityStorage } from '../host/physics/storage.ts';
 import { createAndVerifyProposalPatch } from '../host/watchdog/sandbox.ts';
 import { scanUnifiedDiffForSecurity } from '../host/watchdog/security-scan.ts';
-import { queryPolityGovernanceInfo, resolveAllowedPublicLawPath } from '../src/agent/boundary.ts';
-import { signSession } from '../worker/src/wiki/auth.ts';
+import { queryPolityGovernanceInfo, resolveAllowedPublicLawPath } from '../laws/society/vex-bot/agent/boundary.ts';
+import { signSession } from '../worker/src/polity/auth.ts';
 import workerEntry from '../worker/src/index.js';
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
@@ -35,7 +35,7 @@ function createRealSqliteD1() {
   db.exec(readFileSync(join(REPO_ROOT, 'worker/migrations/0010_polity_native_console.sql'), 'utf8'));
   db.exec(readFileSync(join(REPO_ROOT, 'worker/migrations/0011_autonomous_governance.sql'), 'utf8'));
   db.exec(readFileSync(join(REPO_ROOT, 'worker/migrations/0012_executive_veto.sql'), 'utf8'));
-  db.exec(`CREATE TABLE IF NOT EXISTS memory_site_access (guild_id TEXT PRIMARY KEY, access TEXT NOT NULL, updated_at INTEGER NOT NULL, updated_by TEXT);`);
+  db.exec(readFileSync(join(REPO_ROOT, 'worker/migrations/0013_polity_audit_index.sql'), 'utf8'));
 
   const bindStmt = (sql, params = []) => {
     const ordered = [];
@@ -187,7 +187,6 @@ async function runSecurityAndMinimalConsoleTests() {
       polityDbPath,
       databaseDbPath: join(tmpDb, 'database.sqlite'),
       archiveDbPath: join(tmpDb, 'archive.sqlite'),
-      memoryDbPath: join(tmpDb, 'memory.sqlite'),
     });
 
     const { runtime } = createHostPolityStack({
@@ -195,12 +194,11 @@ async function runSecurityAndMinimalConsoleTests() {
       storage,
       discord: null,
       cloudflare: null,
-      signingKey: SIGNING_KEY,
     });
     await runtime.reconcileAll();
 
     const status = runtime.getStatus();
-    assert.equal(status.loadedDomains.length, 8, 'Clean Two-World Polity has 8 modules (5 society + democracy + police + governance)');
+    assert.equal(status.loadedDomains.length, 7, 'Clean Two-World Polity has 7 modules (4 society + democracy + police + governance)');
     assert.ok(status.loadedDomains.includes('democracy'));
     assert.ok(status.loadedDomains.includes('police'));
     assert.ok(status.loadedDomains.includes('governance'));
@@ -221,7 +219,11 @@ async function runSecurityAndMinimalConsoleTests() {
           provider: 'openai',
           model: INITIAL_CONSTITUTION.canonicalLawModel.model,
           text: JSON.stringify({
-            scores: ids.map((id) => ({ userId: id, score: id === 'attacker-1' ? 0 : 1, reason: '独立評価' })),
+            votes: ids.map((id) =>
+              id === 'attacker-1'
+                ? { userId: id, relevant: false, approvalPct: null, reason: '独立評価（棄権）' }
+                : { userId: id, relevant: true, approvalPct: 80, reason: '独立評価' },
+            ),
           }),
           toolCalls: [],
           finishReason: 'stop',
@@ -252,23 +254,30 @@ async function runSecurityAndMinimalConsoleTests() {
 
     // 4. Vexちゃん Unified Law Guide (code-is-constitution, public allowlist, private case privacy)
     const lawsInfo = JSON.parse(queryPolityGovernanceInfo(GUILD_ID, { action: 'laws' }));
-    assert.equal(lawsInfo.modules.length, 8);
+    assert.equal(lawsInfo.modules.length, 7);
     assert.match(lawsInfo.note, /すべてが laws\/\*\* の実行可能コードモジュール/);
 
     const codeOk = JSON.parse(queryPolityGovernanceInfo(GUILD_ID, { action: 'code', path: 'constitution/charter.ts' }));
     assert.equal(codeOk.tier, 'constitutional');
     assert.match(codeOk.content, /INITIAL_CONSTITUTION/);
+    assert.match(codeOk.content, /CONSTITUTIONAL_ARTICLES/);
+
+    const constMdOk = JSON.parse(queryPolityGovernanceInfo(GUILD_ID, { action: 'code', path: 'constitution/CONSTITUTION.md' }));
+    assert.equal(constMdOk.tier, 'constitutional');
+    assert.match(constMdOk.content, /Sakana 憲法/);
 
     const webCodeOk = JSON.parse(queryPolityGovernanceInfo(GUILD_ID, { action: 'code', path: 'worker/src/polity/router.ts' }));
     assert.equal(webCodeOk.tier, 'restricted');
 
     const codeHostBlocked = JSON.parse(queryPolityGovernanceInfo(GUILD_ID, { action: 'code', path: 'host/watchdog/ipc.ts' }));
     assert.match(codeHostBlocked.error, /2Bポリシー/);
-    assert.equal(resolveAllowedPublicLawPath(REPO_ROOT, 'src/agent/llm.ts').ok, false);
+    assert.equal(resolveAllowedPublicLawPath(REPO_ROOT, 'host/boot.ts').ok, false);
+    assert.equal(resolveAllowedPublicLawPath(REPO_ROOT, '.env').ok, false);
+    assert.equal(resolveAllowedPublicLawPath(REPO_ROOT, 'laws/society/vex-bot/agent/llm.ts').ok, true);
 
     const casePrivacy = JSON.parse(queryPolityGovernanceInfo(GUILD_ID, { action: 'cases' }));
     assert.match(casePrivacy.privacyNotice, /非公開保護/);
-    console.log('[PASS] 4. Vexちゃん governance tool reads unified Constitution/Laws/Web code & blocks host/** and src/**');
+    console.log('[PASS] 4. Vexちゃん governance tool reads unified Constitution/Articles/Laws/Web code & blocks host/** and secrets');
 
     // 5. Minimal 3-Screen Cloudflare Worker Console (`法` / `改正` / `自分の枠`)
     const d1 = createRealSqliteD1();
@@ -283,8 +292,6 @@ async function runSecurityAndMinimalConsoleTests() {
       DISCORD_CLIENT_ID: '1561330177924141127',
       DISCORD_CLIENT_SECRET: 'test-discord-client-secret',
     };
-    // Simulate production state where Memory Wiki is set to 'off': Polity Discord login MUST still work!
-    d1.db.prepare(`INSERT INTO memory_site_access (guild_id, access, updated_at, updated_by) VALUES (?, 'off', ?, NULL)`).run(GUILD_ID, Date.now());
 
     const localBridge = {
       isConfigured: () => true,
@@ -371,8 +378,16 @@ async function runSecurityAndMinimalConsoleTests() {
     assert.equal(authTarget.searchParams.get('redirect_uri'), 'https://sakana.takos.jp/auth/callback');
     assert.match(loginRes.headers.get('set-cookie') ?? '', /sk_state=.*; Path=\/auth;/);
 
-    const logoutRes = await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/logout`), env);
-    assert.equal(logoutRes.status, 302);
+    const getLogoutRes = await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/logout`), env);
+    assert.equal(getLogoutRes.status, 405, 'GET /logout must be rejected to prevent login-CSRF');
+    const logoutRes = await workerEntry.fetch(
+      new Request(`https://sakana.takos.jp/${GUILD_ID}/logout`, {
+        method: 'POST',
+        headers: { origin: 'https://sakana.takos.jp' },
+      }),
+      env,
+    );
+    assert.equal(logoutRes.status, 303);
     assert.equal(logoutRes.headers.get('location'), `/${GUILD_ID}`);
     assert.match(logoutRes.headers.get('set-cookie') ?? '', new RegExp(`sk_session_${GUILD_ID}=; Max-Age=0`));
 
@@ -410,22 +425,51 @@ async function runSecurityAndMinimalConsoleTests() {
       303,
     );
 
-    const ovrForm = new FormData();
-    ovrForm.set('score', '2');
-    ovrForm.set('reason', '良い改善です');
+    // Seed active proposal `prop-demo` & verify removed direct-evaluation override route returns 405!
+    await localBridge.pushJson('/api/polity/proposal', {
+      guildId: GUILD_ID,
+      proposalId: 'prop-demo',
+      tier: 'ordinary',
+      status: 'voting_window',
+      title: 'デモ改正案',
+      summary: 'テスト用アクティブ案',
+      baseCommit: 'aaaaaaa',
+      candidateCommit: 'bbbbbbb',
+      diffText: '+export const demo = 1;',
+      changedFiles: ['laws/society/demo/index.ts'],
+      testPassed: true,
+      testSummary: 'ok',
+      courtApproved: true,
+      courtNotes: 'ok',
+      socialScore: { approvalRatePct: 76.5, supportCount: 3, opposeCount: 1, abstainCount: 0, relevantWeight: 4, weightedMargin: 106 },
+      createdAtMs: Date.now(),
+    });
+    const ovrRemovedForm = new FormData();
+    ovrRemovedForm.set('score', '100');
     assert.equal(
       (
         await workerEntry.fetch(
           new Request(`https://sakana.takos.jp/${GUILD_ID}/changes/prop-demo/override`, {
             method: 'POST',
             headers: { origin: 'https://sakana.takos.jp', cookie: `sk_session_${GUILD_ID}=${sessionToken}` },
-            body: ovrForm,
+            body: ovrRemovedForm,
           }),
           env,
         )
       ).status,
-      303,
+      405,
+      'Removed per-proposal override route MUST return 405 Method Not Allowed',
     );
+    const propDetailHtml = await (
+      await workerEntry.fetch(
+        new Request(`https://sakana.takos.jp/${GUILD_ID}/changes/prop-demo`, {
+          headers: { cookie: `sk_session_${GUILD_ID}=${sessionToken}` },
+        }),
+        env,
+      )
+    ).text();
+    assert.match(propDetailHtml, /76\.5%/, 'Proposal detail must display 0-100% approval rate');
+    assert.equal(propDetailHtml.includes('評価を上書き'), false, 'Direct evaluation override form must be removed');
 
     // Sync a live executive run & verify Observer Veto endpoint (non-observer gets 403, observer gets 303)
     await localBridge.pushJson('/api/polity/meta', {
@@ -466,7 +510,7 @@ async function runSecurityAndMinimalConsoleTests() {
       testSummary: 'ok',
       courtApproved: true,
       courtNotes: 'ok',
-      socialScore: { netScore: 3, supportCount: 2, opposeCount: 0 },
+      socialScore: { approvalRatePct: 85, supportCount: 2, opposeCount: 0, abstainCount: 0 },
       createdAtMs: Date.now() - 1000,
     });
     await localBridge.pushJson('/api/polity/proposal', {
@@ -484,7 +528,7 @@ async function runSecurityAndMinimalConsoleTests() {
       testSummary: 'ok',
       courtApproved: true,
       courtNotes: 'ok',
-      socialScore: { netScore: -2, supportCount: 0, opposeCount: 1 },
+      socialScore: { approvalRatePct: 20, supportCount: 0, opposeCount: 1, abstainCount: 0 },
       createdAtMs: Date.now(),
     });
 
@@ -499,7 +543,7 @@ async function runSecurityAndMinimalConsoleTests() {
       env,
     );
     assert.equal(vetoRes.status, 303);
-    assert.equal(vetoRes.headers.get('location'), `/${GUILD_ID}/records`);
+    assert.equal(vetoRes.headers.get('location'), `/${GUILD_ID}/records?vetoed=1`);
 
     // Tab 2 (`/changes`) must remain strictly proposals & voting ONLY (NO autonomous run logs!)
     // and fold internal pre-vote rejections cleanly inside <details>.
@@ -534,7 +578,7 @@ async function runSecurityAndMinimalConsoleTests() {
         env,
       )
     ).json();
-    assert.equal(actionsJson.actions.length, 3);
+    assert.equal(actionsJson.actions.length, 2);
     console.log('[PASS] 5. Minimal 3-screen Worker Console (法 / 改正 / 自分の枠, 2B enforced, strict CSP, zero inline styles, CSRF & OAuth)');
 
     await runtime.shutdown();

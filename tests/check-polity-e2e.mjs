@@ -11,6 +11,7 @@ import { setPhysicsAiRequesterForTests } from '../host/physics/ai.ts';
 import { signHumanAction } from '../host/physics/signing.ts';
 import { PolityStorage } from '../host/physics/storage.ts';
 import { PolityWatchdog } from '../host/watchdog/index.ts';
+import { createInProcessWatchdogIpc } from '../host/watchdog/ipc.ts';
 import { aggregateSocialScores } from '../laws/democracy/index.ts';
 import { handlePolityNativeRequest } from '../worker/src/polity/router.ts';
 
@@ -136,7 +137,6 @@ async function runE2E() {
     polityDbPath: join(tmpDir, 'polity.sqlite'),
     databaseDbPath: join(tmpDir, 'database.sqlite'),
     archiveDbPath: join(tmpDir, 'archive.sqlite'),
-    memoryDbPath: join(tmpDir, 'memory.sqlite'),
   });
 
   try {
@@ -166,20 +166,26 @@ async function runE2E() {
     watchdog.initializeGenesis(genesisCommit);
 
     let mockNow = now;
+    const ipcClient = createInProcessWatchdogIpc({
+      watchdog,
+      signingKey: SIGNING_KEY,
+      observerRoleId: OBSERVER_ROLE,
+      roleFetcher: async () => [OBSERVER_ROLE],
+      now: () => mockNow,
+    });
     const { runtime } = createHostPolityStack({
       repoDir,
       storage,
-      signingKey: SIGNING_KEY,
       discord: null,
       cloudflare: null,
-      watchdog,
+      ipcClient,
       now: () => mockNow,
     });
     await runtime.reconcileAll();
 
-    // 1. Verify all 8 clean Law Modules loaded (5 society + democracy + police + governance)
+    // 1. Verify all 7 clean Law Modules loaded (4 society + democracy + police + governance)
     const status = runtime.getStatus();
-    assert.equal(status.loadedDomains.length, 8);
+    assert.equal(status.loadedDomains.length, 7);
     assert.ok(status.loadedDomains.includes('democracy'));
     assert.ok(status.loadedDomains.includes('police'));
     assert.ok(status.loadedDomains.includes('governance'));
@@ -189,14 +195,15 @@ async function runE2E() {
     assert.ok(status.commandNames.includes('top'));
     console.log(`[PASS] 1. All ${status.loadedDomains.length} Law Modules booted cleanly (${status.commandNames.length} commands)`);
 
-    // 2. Context Democracy: unified 1-slot C(u), opt-in reference auto-draft, human precedence, delete honors unknown
+    // 2. Context Democracy: unified 1-slot C(u), active auto-generation, human edit precedence, delete opt-out
     const contextApi = runtime.getService('democracy');
     assert.ok(contextApi);
     contextApi.updateAutoDraftHelper(GUILD_ID, 'user-a', '自動抽出ドラフト');
     const draftOnlySlot = contextApi.getCitizenContext(GUILD_ID, 'user-a');
     assert.equal(draftOnlySlot.autoDraft, '自動抽出ドラフト');
-    assert.equal(draftOnlySlot.source, 'unknown', 'Unadopted auto-draft must stay unknown until explicitly saved by the citizen');
-    assert.equal(draftOnlySlot.effectiveText, '');
+    assert.equal(draftOnlySlot.source, 'auto_draft', 'Auto-generated C(u) must be active for citizens who have not edited or opted out');
+    assert.equal(draftOnlySlot.effectiveText, '自動抽出ドラフト');
+    assert.equal(contextApi.listActiveContexts(GUILD_ID).some((s) => s.userId === 'user-a' && s.source === 'auto_draft'), true);
     contextApi.setHumanContext(GUILD_ID, 'user-a', '新規参加者に優しいコミュニティにしたい。過剰な制限は反対。');
     contextApi.updateAutoDraftHelper(GUILD_ID, 'user-a', '上書き試行');
     assert.equal(contextApi.getCitizenContext(GUILD_ID, 'user-a').source, 'human');
@@ -206,32 +213,34 @@ async function runE2E() {
     contextApi.deleteHumanContext(GUILD_ID, 'user-del');
     contextApi.updateAutoDraftHelper(GUILD_ID, 'user-del', '削除後の自動抽出はブロックされるべき');
     assert.equal(contextApi.getCitizenContext(GUILD_ID, 'user-del').source, 'unknown');
+    assert.equal(contextApi.getCitizenContext(GUILD_ID, 'user-del').effectiveText, '');
+    assert.equal(contextApi.listActiveContexts(GUILD_ID).some((s) => s.userId === 'user-del'), false);
 
-    // Deterministic social-choice check: generalized majority over bounded [-2..+2] intact C(u) ballots
-    // - Strong majority beats single -2 (no 1-person deadlock): +2 + 2 - 2 = +2 > 0 -> passes
+    // Deterministic social-choice check: 0%–100% weighted approval rate (>50% passes; irrelevant = abstention)
+    // - 2 strong supporters (100%, 100%) beat 1 strong opponent (0%): avg = 66.7% > 50% -> passes
     const majorityWin = aggregateSocialScores([
-      { userId: 'u1', score: 2, reason: 'good', overriddenByHuman: false },
-      { userId: 'u2', score: 2, reason: 'good', overriddenByHuman: false },
-      { userId: 'u3', score: -2, reason: 'harm', overriddenByHuman: true },
+      { userId: 'u1', relevant: true, approvalPct: 100, weight: 1, reason: 'good' },
+      { userId: 'u2', relevant: true, approvalPct: 100, weight: 1, reason: 'good' },
+      { userId: 'u3', relevant: true, approvalPct: 0, weight: 1, reason: 'harm' },
     ]);
-    assert.equal(majorityWin.netScore, 2);
+    assert.equal(majorityWin.approvalRatePct, 66.7);
     assert.equal(majorityWin.recommended, true);
-    assert.equal(majorityWin.severeHarmCount, 1);
+    assert.equal(majorityWin.strongOpposeCount, 1);
 
-    // - Strong minority concern (-2) outweighs weak +1: +1 - 2 = -1 <= 0 -> rejected
+    // - Strong opponent (0%) outweighs mild supporter (75%): avg = 37.5% <= 50% -> rejected
     const intensityBlock = aggregateSocialScores([
-      { userId: 'u1', score: 1, reason: 'mild', overriddenByHuman: false },
-      { userId: 'u2', score: -2, reason: 'strong harm', overriddenByHuman: false },
+      { userId: 'u1', relevant: true, approvalPct: 75, weight: 1, reason: 'mild' },
+      { userId: 'u2', relevant: true, approvalPct: 0, weight: 1, reason: 'strong harm' },
     ]);
-    assert.equal(intensityBlock.netScore, -1);
+    assert.equal(intensityBlock.approvalRatePct, 37.5);
     assert.equal(intensityBlock.recommended, false);
 
-    // - Tie with Status Quo (0) does NOT pass: +1 - 1 = 0 <= 0 -> rejected
+    // - Exact 50% tie with Status Quo does NOT pass: avg = 50% <= 50% -> rejected
     const tieScore = aggregateSocialScores([
-      { userId: 'u1', score: 1, reason: 'ok', overriddenByHuman: false },
-      { userId: 'u2', score: -1, reason: 'no', overriddenByHuman: false },
+      { userId: 'u1', relevant: true, approvalPct: 75, weight: 1, reason: 'ok' },
+      { userId: 'u2', relevant: true, approvalPct: 25, weight: 1, reason: 'no' },
     ]);
-    assert.equal(tieScore.netScore, 0);
+    assert.equal(tieScore.approvalRatePct, 50);
     assert.equal(tieScore.recommended, false);
     console.log('[PASS] 2. Context Democracy C(u) sovereignty, delete-unknown & generalized-majority social choice');
 
@@ -319,7 +328,7 @@ async function runE2E() {
         return {
           provider: req.spec.provider,
           model: req.spec.model,
-          text: JSON.stringify({ score: 2, reason: '新規参加者に優しい方向性と強く合致' }),
+          text: JSON.stringify({ relevant: true, approvalPct: 95, reason: '新規参加者に優しい方向性と強く合致' }),
           toolCalls: [],
           finishReason: 'stop',
           usage: { promptTokens: 150, completionTokens: 40, cachedTokens: 0, estimatedUsd: 0.0002 },
@@ -377,13 +386,13 @@ async function runE2E() {
         actorUserId: 'obs-user-1',
         actorRoleIds: [OBSERVER_ROLE],
         targetId: proposed.proposalId,
-        source: 'discord',
+        source: 'web_oauth',
         timestampMs: mockNow + 1000,
-        data: {},
+        data: { choice: 'rollback' },
       },
       SIGNING_KEY,
     );
-    storage.appendSignedHumanAction(rollbackAction);
+    await ipcClient.call('verify_web_action', { action: rollbackAction });
     const rbOutcome = await govApi.publishAndAdvanceProposal(proposed.proposalId);
     assert.equal(rbOutcome.rolledBack, true);
     assert.equal(rbOutcome.status, 'rolled_back');
