@@ -18,7 +18,7 @@ import type { LawExecutionContext } from '../../constitution/types.js';
 import { UNTRUSTED_DATA_SYSTEM_RULE, wrapUntrustedData } from '../../host/physics/prompt-guard.js';
 import { listAllowedPublicLawFiles } from '../../host/physics/public-code.js';
 import type { PolityStorage } from '../../host/physics/storage.js';
-import { casePicker } from '../police/case-picker.js';
+import { casePicker, pendingTrialNotice } from '../police/case-picker.js';
 import type { PoliceLawApi } from '../police/api.js';
 import { getReadyDiscordClient, NO_MENTIONS, resolveForumTagIds } from '../shared/discord.js';
 import { runAgentLoop } from '../shared/agent-loop.js';
@@ -29,7 +29,7 @@ import {
 } from '../shared/investigate-tools.js';
 import { executeJapanLawTool, isJapanLawToolName, JAPAN_LAW_TOOLS } from '../shared/japan-law-tools.js';
 import { formatCaseStatusJa, formatRuleNameJa, parseJsonFromLlm, sha256Short } from '../shared/polity-utils.js';
-import type { ArchiveLawApi } from '../society/archive/api.js';
+import { PUBLIC_EVIDENCE_TOOLS, publicEvidence } from './review-evidence.js';
 import type { WebPortalSyncApi } from '../society/web-portal/api.js';
 import { courtChannelIdFor } from './channels.js';
 import { formatDetailedStatutesForPrompt } from '../police/statutes.js';
@@ -45,7 +45,7 @@ import { BANNED_WORDS } from '../police/rules.js';
  *      - `自分の事件を確認` -> Ephemeral summary of the citizen's cases & `#裁判所`/Web links
  *   2. Direct new Forum posts created by citizens inside `#裁判所` are automatically heard and ruled on.
  *   3. Any citizen constitutional petition ruled `違憲` is surfaced to Parliament Planner (`inspect_state`)
- *      and cleared once a remediation amendment is queued (`markCourtPetitionRemediated`).
+ *      and cleared once a remediation amendment is finalized (`markCourtPetitionRemediated`).
  */
 
 const PETITION_COOLDOWN_MS = 5 * 60_000;
@@ -285,18 +285,7 @@ export async function adjudicateCitizenConstitutionalPetition(
           parameters: { type: 'object', properties: { limit: { type: 'integer' } } },
         },
       },
-      {
-        type: 'function' as const,
-        function: {
-          name: 'search_archive',
-          description: '公開ログアーカイブから申立てに関連する事実・発言を検索する。',
-          parameters: {
-            type: 'object',
-            properties: { query: { type: 'string' }, limit: { type: 'integer' } },
-            required: ['query'],
-          },
-        },
-      },
+      ...PUBLIC_EVIDENCE_TOOLS,
       ...JAPAN_LAW_TOOLS,
       {
         type: 'function' as const,
@@ -360,6 +349,7 @@ export async function adjudicateCitizenConstitutionalPetition(
       domain: 'governance',
       role: 'citizen_constitutional_petition',
       tools: petitionTools,
+      decisionTools: ['deliver_petition_ruling'],
       maxTurns: 18,
       maxOutputTokens: 3000,
       systemPrompt: [
@@ -397,27 +387,13 @@ export async function adjudicateCitizenConstitutionalPetition(
           case 'list_past_rulings': {
             const lim = Math.max(1, Math.min(20, typeof args.limit === 'number' ? args.limit : 10));
             const list = storage ? listCitizenCourtPetitions(storage, input.guildId).slice(-lim) : [];
-            return { output: wrapUntrustedData('PAST_PETITIONS', JSON.stringify(list), 6000).block };
+            const rulings = list.map(({ petitionId, subject, verdict, rulingSummary, rulingNotes }) =>
+              ({ petitionId, subject, verdict, rulingSummary, rulingNotes }));
+            return { output: wrapUntrustedData('PAST_PETITIONS', JSON.stringify(rulings), Infinity).block };
           }
-          case 'search_archive': {
-            const archive = ctx.services.get<ArchiveLawApi>('society/archive');
-            const hits = archive
-              ? archive.searchPublicMessages(input.guildId, String(args.query ?? ''), Math.min(20, typeof args.limit === 'number' ? args.limit : 10))
-              : [];
-            return {
-              output: wrapUntrustedData(
-                'ARCHIVE_SEARCH',
-                JSON.stringify(
-                  hits.map((m) => ({
-                    channelId: m.channelId,
-                    createdAt: new Date(m.createdAtMs).toISOString().slice(0, 10),
-                    content: m.content.replace(/\s+/g, ' ').slice(0, 200),
-                  })),
-                ),
-                5000,
-              ).block,
-            };
-          }
+          case 'search_archive':
+          case 'read_message_context':
+            return { output: publicEvidence(ctx, input.guildId, name, args) };
           case 'deliver_petition_ruling':
             return { output: { ok: true, recorded: true }, done: true, result: normalizeRuling(args) };
           default:
@@ -860,7 +836,7 @@ export async function handleCourtModalInteraction(
     }
     const result = await police.submitPrivateDefense(caseId, modal.user.id, defenseText);
     if (!result) {
-      await modal.editReply({ content: 'この案件は対象外です（審理済み・期限切れ）。' });
+      await modal.editReply({ content: pendingTrialNotice(storage, caseId, modal.user.id) ?? 'この案件は対象外です（審理済み・期限切れ）。' });
       return true;
     }
     const verdictLabel = result.status === 'acquitted' ? '無罪（解除）' : '有罪確定';
@@ -975,6 +951,12 @@ export async function handleDirectCourtForumPost(
     const police = ctx.services.get<PoliceLawApi>('police');
     if (police) {
       const result = await police.submitPrivateDefense(matchedAppealCase.case_id, snap.authorId, content);
+      if (!result) {
+        const content = pendingTrialNotice(storage, matchedAppealCase.case_id, snap.authorId)
+          ?? 'この案件の受付状況を「自分の案件」で確認してください。';
+        await thread.send({ content, allowedMentions: NO_MENTIONS }).catch(() => {});
+        return true;
+      }
       if (result) {
         const verdictLabel = result.status === 'acquitted' ? '違反なし（ロール解除・復元）' : '有罪確定';
         if (forum && 'setAppliedTags' in thread && typeof thread.setAppliedTags === 'function') {

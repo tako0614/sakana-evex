@@ -175,6 +175,7 @@ const LEGISLATOR_TOOLS: readonly AiToolDefinition[] = [
         type: 'object',
         properties: {
           ...proposalTextFields,
+          evidenceSummary: { type: 'string', description: '根拠資料の要点と未確認範囲（1200文字以内）' },
         },
         required: ['title', 'summary'],
       },
@@ -368,6 +369,7 @@ export async function legislatePlanInSandbox(
               guildId,
               title,
               summary,
+              evidenceSummary: String(args.evidenceSummary ?? plan.evidenceSummary ?? '').trim().slice(0, 1200) || undefined,
               baseCommit,
               verifyCommand: options.verifyCommand,
               deliberationId: plan.deliberationId,
@@ -433,6 +435,7 @@ export async function legislatePlanInSandbox(
         guildId,
         title: outcome.result.title,
         summary: outcome.result.summary,
+        evidenceSummary: plan.evidenceSummary,
         baseCommit,
         verifyCommand: options.verifyCommand,
         deliberationId: plan.deliberationId,

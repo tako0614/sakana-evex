@@ -1,3 +1,4 @@
+import type { PolityStorage } from '../../host/physics/storage.js';
 import { ActionRowBuilder, ButtonBuilder, ButtonStyle, MessageFlags } from 'discord.js';
 import { formatRuleNameJa } from '../shared/polity-utils.js';
 
@@ -27,4 +28,15 @@ export function casePicker(guildId: string, cases: readonly OpenCase[], ephemera
     allowedMentions: { parse: [] as never[] },
     ...(ephemeral ? { flags: MessageFlags.Ephemeral as const } : {}),
   };
+}
+
+export function pendingTrialNotice(storage: PolityStorage, caseId: string, userId: string): string | null {
+  const row = storage.polityDb.prepare(
+    'SELECT verdict_json FROM law_cases WHERE case_id = ? AND target_user_id = ?',
+  ).get(caseId, userId) as { verdict_json?: string } | undefined;
+  if (!row?.verdict_json) return null;
+  try {
+    return JSON.parse(row.verdict_json)?.trialPending === true
+      ? '提出内容を保存しました。審理を再試行するので、再提出は不要です。' : null;
+  } catch { return null; }
 }

@@ -1,4 +1,4 @@
-import { APPEAL_WINDOW_MS, TRIAL_DEFENSE_WINDOW_MS, detentionReason, detentionCriterion, detentionFields, readRuleFile, reviewPrompt, ruleFileParameters } from './procedure.js';
+import { APPEAL_WINDOW_MS, TRIAL_DEFENSE_WINDOW_MS, detentionReason, detentionCriterion, detentionFields, readAnchoredPublicMessageContext, readRuleFile, reviewPrompt, ruleFileParameters } from './procedure.js';
 import { randomUUID } from 'node:crypto';
 import { ActionRowBuilder, ButtonBuilder, ButtonStyle, type Client } from 'discord.js';
 import { POLITY_CONFIG, resolveInternalChannelId, resolvePoliceDryRun } from '../../config.js';
@@ -7,7 +7,7 @@ import { wrapUntrustedData } from '../../host/physics/prompt-guard.js';
 import type { PolityStorage } from '../../host/physics/storage.js';
 import { runAgentLoop } from '../shared/agent-loop.js';
 import { getReadyDiscordClient, NO_MENTIONS } from '../shared/discord.js';
-import { readPublicMessageContext, readUserCaseHistory } from '../shared/investigate-tools.js';
+import { readUserCaseHistory } from '../shared/investigate-tools.js';
 import { executeJapanLawTool, isJapanLawToolName, JAPAN_LAW_TOOLS, verifiedArticleCitations } from '../shared/japan-law-tools.js';
 import { formatRuleNameJa, parseJsonFromLlm } from '../shared/polity-utils.js';
 import type { ArchiveLawApi } from '../society/archive/api.js';
@@ -28,6 +28,7 @@ export { APPEAL_WINDOW_MS, TRIAL_DEFENSE_WINDOW_MS } from './procedure.js';
 const STALE_ADJUDICATING_RECOVERY_MS = 5 * 60 * 1000;
 const PRIOR_OFFENSE_LOOKBACK_MS = POLICE_THRESHOLDS.repeatEscalationWindowMs;
 const MAX_DEFAULT_TRIALS_PER_TICK = 5;
+const MAX_AUTOMATIC_TRIAL_RETRIES = 3;
 
 export function hasActivePoliceSanction(
   storage: PolityStorage,
@@ -552,6 +553,11 @@ export async function adjudicateInitialReport(
 
   try {
     const wrappedEvidence = wrapUntrustedData('REPORT_EVIDENCE', input.evidenceSummary, 1200);
+    const wrappedContext = wrapUntrustedData(
+      'PUBLIC_MESSAGE_CONTEXT',
+      JSON.stringify(readAnchoredPublicMessageContext(ctx, input.guildId, input.messageId, { preview: true })),
+      Infinity,
+    );
     if (wrappedEvidence.analysis.flagged) {
       ctx.host.auditAppend?.({
         eventType: 'prompt_injection_flagged',
@@ -577,7 +583,8 @@ export async function adjudicateInitialReport(
       maxOutputTokens: 2400,
       maxToolOutputChars: 6000,
       systemPrompt: reviewPrompt('report'),
-      userPrompt: `直近30日の違反認定歴: ${priorSanctionedCount}件${input.channelId ? `\nチャンネルID: ${input.channelId}` : ''}${input.messageId ? `\n対象メッセージID: ${input.messageId}` : ''}\n通報内容:\n${wrappedEvidence.block}`,
+      userPrompt: `直近30日の違反認定歴: ${priorSanctionedCount}件${input.channelId ? `\nチャンネルID: ${input.channelId}` : ''}${input.messageId ? `\n対象メッセージID: ${input.messageId}` : ''}\n通報内容:\n${wrappedEvidence.block}\n\n対象投稿IDに固定した公開前後文脈（返信元を含む。取得不能・対象なしの場合は明示。別投稿で代用しない）:\n${wrappedContext.block}`,
+      decisionTools: ['indict_or_dismiss', 'issue_case_verdict'],
       executeTool: async (name, args) => {
         switch (name) {
           case 'read_message_context':
@@ -585,13 +592,12 @@ export async function adjudicateInitialReport(
               output: wrapUntrustedData(
                 'MESSAGE_CONTEXT',
                 JSON.stringify(
-                  readPublicMessageContext(ctx, input.guildId, {
-                    channelId: typeof args.channelId === 'string' ? args.channelId : input.channelId,
-                    messageId: typeof args.messageId === 'string' ? args.messageId : input.messageId,
-                    limit: typeof args.limit === 'number' ? args.limit : 16,
-                  }),
+                  readAnchoredPublicMessageContext(ctx, input.guildId,
+                    typeof args.messageId === 'string' ? args.messageId : input.messageId,
+                    { before: typeof args.limit === 'number' ? Math.floor(args.limit / 2) : 5,
+                      after: typeof args.limit === 'number' ? Math.ceil(args.limit / 2) : 5 }),
                 ),
-                5000,
+                Infinity,
               ).block,
             };
           case 'get_user_case_history':
@@ -614,12 +620,13 @@ export async function adjudicateInitialReport(
                 'ARCHIVE_SEARCH',
                 JSON.stringify(
                   hits.map((m) => ({
+                    messageId: m.id,
                     channelId: m.channelId,
                     createdAt: new Date(m.createdAtMs).toISOString().slice(0, 19),
                     content: m.content.replace(/\s+/g, ' ').slice(0, 220),
                   })),
                 ),
-                5000,
+                Infinity,
               ).block,
             };
           }
@@ -826,6 +833,7 @@ export async function investigateChannelReport(
       domain: 'police',
       role: 'report_channel_adjudication',
       tools: CHANNEL_REPORT_TOOLS,
+      decisionTools: ['report_violation', 'finish_investigation'],
       maxTurns: 12,
       maxOutputTokens: 2400,
       maxToolOutputChars: 6000,
@@ -838,13 +846,12 @@ export async function investigateChannelReport(
               output: wrapUntrustedData(
                 'MESSAGE_CONTEXT',
                 JSON.stringify(
-                  readPublicMessageContext(ctx, input.guildId, {
-                    channelId: typeof args.channelId === 'string' ? args.channelId : input.channelId,
-                    messageId: typeof args.messageId === 'string' ? args.messageId : undefined,
-                    limit: typeof args.limit === 'number' ? args.limit : 20,
-                  }),
+                  readAnchoredPublicMessageContext(ctx, input.guildId,
+                    typeof args.messageId === 'string' ? args.messageId : undefined,
+                    { before: typeof args.limit === 'number' ? Math.floor(args.limit / 2) : 5,
+                      after: typeof args.limit === 'number' ? Math.ceil(args.limit / 2) : 5 }),
                 ),
-                5000,
+                Infinity,
               ).block,
             };
           case 'get_user_case_history': {
@@ -870,12 +877,13 @@ export async function investigateChannelReport(
                 'ARCHIVE_SEARCH',
                 JSON.stringify(
                   hits.map((m) => ({
+                    messageId: m.id,
                     channelId: m.channelId,
                     createdAt: new Date(m.createdAtMs).toISOString().slice(0, 19),
                     content: m.content.replace(/\s+/g, ' ').slice(0, 220),
                   })),
                 ),
-                5000,
+                Infinity,
               ).block,
             };
           }
@@ -1548,20 +1556,33 @@ export async function runDueDefaultTrials(ctx: LawExecutionContext | null, stora
   const now = ctx.now();
   const dueRows = storage.polityDb
     .prepare(
-      `SELECT case_id, target_user_id FROM law_cases
-       WHERE status = 'awaiting_defense' AND created_at_ms <= ?
+      `SELECT case_id, target_user_id, status, defense_text, verdict_json FROM law_cases
+       WHERE (status = 'awaiting_defense'
+              AND COALESCE(json_extract(verdict_json, '$.trialPending'),0) = 0
+              AND (defense_text IS NULL OR TRIM(defense_text) = '')
+              AND COALESCE(json_extract(verdict_json, '$.defenseDeadlineMs'), created_at_ms + ?) <= ?)
+          OR (status IN ('awaiting_defense', 'sanctioned')
+              AND json_extract(verdict_json, '$.trialPending') = 1
+              AND COALESCE(json_extract(verdict_json, '$.trialRetryAtMs'), 0) <= ?
+              AND COALESCE(json_extract(verdict_json, '$.trialRetryCount'), 0) <= ?)
        ORDER BY created_at_ms ASC
        LIMIT ?`,
     )
-    .all(now - TRIAL_DEFENSE_WINDOW_MS, MAX_DEFAULT_TRIALS_PER_TICK) as Array<{
+    .all(TRIAL_DEFENSE_WINDOW_MS, now, now, MAX_AUTOMATIC_TRIAL_RETRIES, MAX_DEFAULT_TRIALS_PER_TICK) as Array<{
     case_id: string;
     target_user_id: string;
+    status: string;
+    defense_text: string | null;
+    verdict_json: string | null;
   }>;
   let completed = 0;
   for (const r of dueRows) {
+    let retrying = false;
+    try { retrying = (JSON.parse(String(r.verdict_json ?? '{}')) as Record<string, unknown>).trialPending === true; } catch { /* Normal due trial. */ }
     const verdict = await runCaseTrialAdjudication(ctx, storage, r.case_id, r.target_user_id, {
-      defenseText: null,
-      isDefaultTrial: true,
+      defenseText: retrying && r.defense_text ? r.defense_text : null,
+      isDefaultTrial: r.status === 'awaiting_defense' && !r.defense_text,
+      scheduledRetry: retrying,
     });
     if (verdict) completed += 1;
   }
@@ -1702,26 +1723,40 @@ async function runCaseTrialAdjudication(
   storage: PolityStorage,
   caseId: string,
   userId: string,
-  options: { readonly defenseText: string | null; readonly isDefaultTrial: boolean },
+  options: { readonly defenseText: string | null; readonly isDefaultTrial: boolean; readonly scheduledRetry?: boolean },
 ): Promise<PoliceCase | null> {
   const claimNow = ctx.now();
   const preRow = storage.polityDb
-    .prepare(`SELECT status FROM law_cases WHERE case_id = ? AND target_user_id = ?`)
-    .get(caseId, userId) as { status?: string } | undefined;
+    .prepare(`SELECT status, verdict_json FROM law_cases WHERE case_id = ? AND target_user_id = ?`)
+    .get(caseId, userId) as { status?: string; verdict_json?: string | null } | undefined;
   if (!preRow) return null;
   const wasPreTrial = preRow.status === 'awaiting_defense';
+  let isPendingRetry = false;
+  try { isPendingRetry = (JSON.parse(String(preRow.verdict_json ?? '{}')) as Record<string, unknown>).trialPending === true; } catch { /* Older rows have no retry metadata. */ }
 
   let claimChanges = 0;
-  if (options.isDefaultTrial) {
+  if (isPendingRetry !== Boolean(options.scheduledRetry)) return null;
+  if (isPendingRetry) {
+    const claim = storage.polityDb
+      .prepare(
+        `UPDATE law_cases SET status = 'adjudicating', updated_at_ms = ?
+         WHERE case_id = ? AND target_user_id = ? AND status = ?
+           AND json_extract(verdict_json, '$.trialPending') = 1
+           AND COALESCE(json_extract(verdict_json, '$.trialRetryAtMs'), 0) <= ?
+           AND COALESCE(json_extract(verdict_json, '$.trialRetryCount'), 0) <= ?`,
+      )
+      .run(claimNow, caseId, userId, preRow.status, claimNow, MAX_AUTOMATIC_TRIAL_RETRIES);
+    claimChanges = Number(claim.changes ?? 0);
+  } else if (options.isDefaultTrial) {
     const claim = storage.polityDb
       .prepare(
         `UPDATE law_cases SET status = 'adjudicating', updated_at_ms = ?
          WHERE case_id = ? AND target_user_id = ?
            AND status = 'awaiting_defense'
            AND (defense_text IS NULL OR TRIM(defense_text) = '')
-           AND created_at_ms <= ?`,
+           AND COALESCE(json_extract(verdict_json, '$.defenseDeadlineMs'), created_at_ms + ?) <= ?`,
       )
-      .run(claimNow, caseId, userId, claimNow - TRIAL_DEFENSE_WINDOW_MS);
+      .run(claimNow, caseId, userId, TRIAL_DEFENSE_WINDOW_MS, claimNow);
     claimChanges = Number(claim.changes ?? 0);
   } else {
     const hasIndefiniteSanction = Boolean(
@@ -1760,6 +1795,31 @@ async function runCaseTrialAdjudication(
     .prepare(`SELECT * FROM law_cases WHERE case_id = ? AND target_user_id = ?`)
     .get(caseId, userId) as Record<string, unknown> | undefined;
   if (!row) return null;
+  const returnPendingForRetry = (): null => {
+    const retryStatus = wasPreTrial ? 'awaiting_defense' : 'sanctioned';
+    let metadata: Record<string, unknown> = {};
+    try { metadata = JSON.parse(String(row.verdict_json ?? '{}')) as Record<string, unknown>; } catch { /* Keep a clean retry record. */ }
+    let retryCount = Math.max(0, Number(metadata.trialRetryCount ?? 0)) + 1;
+    let retryDelayMs = Math.min(60 * 60_000, 60_000 * (2 ** (retryCount - 1)));
+    if (retryCount > MAX_AUTOMATIC_TRIAL_RETRIES) {
+      // Retry three times per burst, then keep the case retryable after a longer pause.
+      retryCount = 0;
+      retryDelayMs = 6 * 60 * 60_000;
+    }
+    const retryAt = ctx.now() + retryDelayMs;
+    const nextMetadata = {
+      ...metadata,
+      status: retryStatus,
+      trialPending: true,
+      trialRetryCount: retryCount,
+      trialRetryAtMs: retryAt,
+    };
+    storage.polityDb
+      .prepare(`UPDATE law_cases SET status = ?, defense_text = COALESCE(?, defense_text), verdict_json = ?, updated_at_ms = ? WHERE case_id = ?`)
+      .run(retryStatus, options.defenseText, JSON.stringify(nextMetadata), ctx.now(), caseId);
+    syncPoliceCaseToWeb(ctx, storage, caseId);
+    return null;
+  };
 
   let caseStatute = resolveStatuteForRuleId(String(row.rule_id));
   if (!caseStatute && row.rule_id === 'police/member-report') {
@@ -1857,15 +1917,22 @@ async function runCaseTrialAdjudication(
       const caseChannelId = row.channel_id ? String(row.channel_id) : null;
       const caseMessageId = row.message_id ? String(row.message_id) : null;
 
+      const wrappedContext = wrapUntrustedData(
+        'PUBLIC_MESSAGE_CONTEXT',
+        JSON.stringify(readAnchoredPublicMessageContext(ctx, guildIdStr, caseMessageId, { preview: true })),
+        Infinity,
+      );
+
       const outcome = await runAgentLoop<Record<string, unknown>>({
         ctx,
         guildId: guildIdStr,
         domain: 'police',
         role: 'case_adjudication',
         tools: TRIAL_ADJUDICATION_TOOLS,
+        decisionTools: ['deliver_trial_verdict', 'issue_case_verdict'],
         maxTurns: 12,
         maxOutputTokens: 2400,
-        maxToolOutputChars: 6000,
+        maxToolOutputChars: 16_000,
         systemPrompt: reviewPrompt(wasPreTrial ? 'trial' : 'appeal', caseStatute ?? undefined),
         userPrompt: [
           `手続種別: ${wasPreTrial ? (options.isDefaultTrial ? '一審（欠席裁判）' : '一審裁判') : '控訴・再審'}`,
@@ -1880,6 +1947,7 @@ async function runCaseTrialAdjudication(
           caseChannelId ? `チャンネルID: ${caseChannelId}` : '',
           caseMessageId ? `対象メッセージID: ${caseMessageId}` : '',
           `起訴・事案概要:\n${wrappedEvidence.block}`,
+          `対象投稿IDに固定した公開前後文脈（返信元を含む。取得不能・対象なしの場合は明示。別投稿で代用しない）:\n${wrappedContext.block}`,
           wrappedDefense
             ? `当事者の弁明・異議申し立て:\n${wrappedDefense.block}`
             : '当事者の弁明: 期限内の提出なし',
@@ -1893,13 +1961,12 @@ async function runCaseTrialAdjudication(
                 output: wrapUntrustedData(
                   'MESSAGE_CONTEXT',
                   JSON.stringify(
-                    readPublicMessageContext(ctx, guildIdStr, {
-                      channelId: typeof args.channelId === 'string' ? args.channelId : caseChannelId,
-                      messageId: typeof args.messageId === 'string' ? args.messageId : caseMessageId,
-                      limit: typeof args.limit === 'number' ? args.limit : 16,
-                    }),
+                    readAnchoredPublicMessageContext(ctx, guildIdStr,
+                      typeof args.messageId === 'string' ? args.messageId : caseMessageId,
+                      { before: typeof args.limit === 'number' ? Math.floor(args.limit / 2) : 5,
+                        after: typeof args.limit === 'number' ? Math.ceil(args.limit / 2) : 5 }),
                   ),
-                  5000,
+                  Infinity,
                 ).block,
               };
             case 'get_user_case_history':
@@ -1922,12 +1989,13 @@ async function runCaseTrialAdjudication(
                   'ARCHIVE_SEARCH',
                   JSON.stringify(
                     hits.map((m) => ({
+                      messageId: m.id,
                       channelId: m.channelId,
                       createdAt: new Date(m.createdAtMs).toISOString().slice(0, 19),
                       content: m.content.replace(/\s+/g, ' ').slice(0, 220),
                     })),
                   ),
-                  5000,
+                  Infinity,
                 ).block,
               };
             }
@@ -1940,8 +2008,9 @@ async function runCaseTrialAdjudication(
             default:
               if (isJapanLawToolName(name)) {
                 const result = await executeJapanLawTool(ctx, name, args);
-                for (const citation of verifiedArticleCitations(name, result)) citations.add(citation);
-                return { output: result };
+                return { output: result, onPresented: () => {
+                  for (const citation of verifiedArticleCitations(name, result)) citations.add(citation);
+                } };
               }
               return { output: { ok: false, error: `Unknown tool: ${name}` } };
           }
@@ -1950,7 +2019,7 @@ async function runCaseTrialAdjudication(
       });
 
       const parsed = outcome.result;
-      if (!parsed) throw new Error('Invalid verdict from adjudication agent');
+      if (typeof parsed?.guilty !== 'boolean') throw new Error('Invalid verdict from adjudication agent');
       const grounds = typeof parsed.reason === 'string' ? parsed.reason.trim().slice(0, 400) : '';
       if (!caseStatute && row.rule_id === 'police/member-report' && typeof parsed.statuteId === 'string') {
         caseStatute = resolveStatuteForRuleId(parsed.statuteId);
@@ -1993,14 +2062,15 @@ async function runCaseTrialAdjudication(
         }
       }
     } catch (error) {
-      ctx.log('warn', 'Trial adjudication AI error; acquitting under benefit-of-the-doubt principle', {
+      ctx.log('warn', 'Trial adjudication incomplete; preserving case for retry', {
         caseId,
         isDefaultTrial: options.isDefaultTrial,
         error: String(error),
       });
-      status = 'acquitted';
-      reason = '審理中にエラーが発生したため、無罪としました。';
+      return returnPendingForRetry();
     }
+  } else {
+    return returnPendingForRetry();
   }
 
   const now = ctx.now();
@@ -2182,7 +2252,7 @@ async function runCaseTrialAdjudication(
   });
 
   // On automatic 24h default trial, DM the defendant with the verdict (and appeal path if convicted) unless dry-run.
-  if (options.isDefaultTrial && !resolvePoliceDryRun()) {
+  if ((options.isDefaultTrial || options.scheduledRetry) && !resolvePoliceDryRun()) {
     const client = getReadyDiscordClient(ctx);
     if (client && client.users?.fetch) {
       const user = await client.users.fetch(userId).catch(() => null);
@@ -2190,7 +2260,7 @@ async function runCaseTrialAdjudication(
         const ruleLabel = formatRuleNameJa(String(row.rule_id));
         const dmText =
           status === 'acquitted'
-            ? `**判決: 無罪（解除）**（${ruleLabel}）\n証拠のみで審理した結果、無罪となりました。\n理由: ${reason}`
+            ? `**判決: 無罪（解除）**（${ruleLabel}）\n審理が完了しました。\n理由: ${reason}`
             : [
                 `**判決: 有罪確定**（${ruleLabel}）`,
                 timeServedRelease
@@ -2200,13 +2270,13 @@ async function runCaseTrialAdjudication(
                     : `処分: ${formatSanctionMeasureJa({ tier: 'mute', durationMs: effectiveFiniteDurationMs })}`,
                 `理由: ${reason}`,
                 '',
-                '不服がある場合は、下のボタンかこの DM への返信から1回限り再審を申し立てできます（元の処分より重くなりません）。',
+                ...(options.isDefaultTrial ? ['不服がある場合は、下のボタンかこの DM への返信から1回限り再審を申し立てできます（元の処分より重くなりません）。'] : []),
               ].join('\n');
         const dmBtns: ButtonBuilder[] = [];
         if (verdictThreadUrl) {
           dmBtns.push(new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('裁判スレッドを見る').setURL(verdictThreadUrl));
         }
-        if (status === 'sanctioned') {
+        if (status === 'sanctioned' && options.isDefaultTrial) {
           dmBtns.unshift(
             new ButtonBuilder()
             .setCustomId(`polity:court:appeal:${String(row.guild_id)}:${caseId}`)

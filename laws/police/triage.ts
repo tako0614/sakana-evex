@@ -1,4 +1,4 @@
-import { TRIAL_DEFENSE_WINDOW_MS, detentionReason, detentionFields, readRuleFile, reviewPrompt, ruleFileParameters } from './procedure.js';
+import { TRIAL_DEFENSE_WINDOW_MS, detentionReason, detentionFields, readAnchoredPublicMessageContext, readRuleFile, reviewPrompt, ruleFileParameters } from './procedure.js';
 import type { Message } from 'discord.js';
 import { resolvePoliceDryRun } from '../../config.js';
 import type { AiToolDefinition, LawExecutionContext } from '../../constitution/types.js';
@@ -6,7 +6,7 @@ import { wrapUntrustedData } from '../../host/physics/prompt-guard.js';
 import type { PolityStorage } from '../../host/physics/storage.js';
 import { runAgentLoop } from '../shared/agent-loop.js';
 import { NO_MENTIONS } from '../shared/discord.js';
-import { readPublicMessageContext, readUserCaseHistory } from '../shared/investigate-tools.js';
+import { readUserCaseHistory } from '../shared/investigate-tools.js';
 import { executeJapanLawTool, isJapanLawToolName, JAPAN_LAW_TOOLS, verifiedArticleCitations } from '../shared/japan-law-tools.js';
 import type { ArchiveLawApi } from '../society/archive/api.js';
 import type { PoliceLawApi } from './api.js';
@@ -226,8 +226,13 @@ export async function triageRealtimeSignal(
       input.messageId,
       input.rawMessage,
     );
-    const wrappedTarget = wrapUntrustedData('TARGET_MESSAGE', input.content, 1600);
+    const wrappedTarget = wrapUntrustedData('TARGET_MESSAGE', input.content, Infinity);
     const wrappedContext = surrounding ? wrapUntrustedData('SURROUNDING_CHANNEL_MESSAGES', surrounding, 4500) : null;
+    const anchoredContext = wrapUntrustedData(
+      'PUBLIC_MESSAGE_CONTEXT',
+      JSON.stringify(readAnchoredPublicMessageContext(ctx, input.guildId, input.messageId, { preview: true })),
+      Infinity,
+    );
     if (wrappedTarget.analysis.flagged) {
       ctx.host.auditAppend?.({
         eventType: 'prompt_injection_flagged',
@@ -266,15 +271,17 @@ export async function triageRealtimeSignal(
       domain: 'police',
       role: 'realtime_signal_triage',
       tools,
+      decisionTools: ['decide_realtime_triage'],
       maxTurns: MAX_TRIAGE_TURNS,
       maxOutputTokens: 1800,
-      maxToolOutputChars: 5000,
+      maxToolOutputChars: 16_000,
       systemPrompt: reviewPrompt('triage', statute),
       userPrompt: [
         `検知シグナル: ${input.signal.signalKind}（信頼度: ${input.signal.confidence} / 手掛かり: ${input.signal.matchedCues.join(', ')}）`,
         `概要: ${input.signal.summary}`,
         `対象ユーザーの直近案件歴: ${priorCases.cases.length}件（うち30日以内有罪 ${priorCases.priorSanctionedLast30d}件） / 直近24時間の同種案内歴: ${hadRecentNudge ? 'あり' : 'なし'}`,
         `対象メッセージ（ch=${input.channelId} msgId=${input.messageId}）:\n${wrappedTarget.block}`,
+        `対象投稿IDに固定した公開前後文脈（返信元を含む。取得不能・対象なしの場合は明示。別投稿で代用しない）:\n${anchoredContext.block}`,
         wrappedContext ? `周囲の会話:\n${wrappedContext.block}` : '',
       ]
         .filter(Boolean)
@@ -286,13 +293,12 @@ export async function triageRealtimeSignal(
               output: wrapUntrustedData(
                 'MESSAGE_CONTEXT',
                 JSON.stringify(
-                  readPublicMessageContext(ctx, input.guildId, {
-                    channelId: input.channelId,
-                    messageId: typeof args.messageId === 'string' ? args.messageId : input.messageId,
-                    limit: typeof args.limit === 'number' ? Math.min(24, Math.max(4, args.limit)) : 16,
-                  }),
+                  readAnchoredPublicMessageContext(ctx, input.guildId,
+                    typeof args.messageId === 'string' ? args.messageId : input.messageId,
+                    { before: typeof args.limit === 'number' ? Math.floor(args.limit / 2) : 5,
+                      after: typeof args.limit === 'number' ? Math.ceil(args.limit / 2) : 5 }),
                 ),
-                4500,
+                Infinity,
               ).block,
             };
           case 'get_user_case_history':
@@ -330,8 +336,9 @@ export async function triageRealtimeSignal(
           default:
             if (isJapanLawToolName(name)) {
               const result = await executeJapanLawTool(ctx, name, args);
-              verifiedJapanLawArticle ||= verifiedArticleCitations(name, result).length > 0;
-              return { output: result };
+              return { output: result, onPresented: () => {
+                verifiedJapanLawArticle ||= verifiedArticleCitations(name, result).length > 0;
+              } };
             }
             return { output: { ok: false, error: `Unknown tool: ${name}` } };
         }
@@ -339,7 +346,11 @@ export async function triageRealtimeSignal(
     });
 
     const decisionObj = outcome.result;
-    if (!decisionObj || decisionObj.decision === 'dismiss') {
+    if (!decisionObj) {
+      lastTriageByKey.delete(cooldownKey);
+      return { ran: false, decision: 'skipped', reason: 'triage_decision_unavailable_retry' };
+    }
+    if (decisionObj.decision === 'dismiss') {
       return {
         ran: true,
         decision: 'dismiss',
@@ -490,12 +501,13 @@ export async function triageRealtimeSignal(
       reason: decisionObj.reason,
     };
   } catch (err) {
-    ctx.log('warn', 'Real-time signal triage failed (fail-closed dismiss)', {
+    ctx.log('warn', 'Real-time signal triage incomplete; leaving signal eligible for retry', {
       guildId: input.guildId,
       signalKind: input.signal.signalKind,
       error: String(err),
     });
-    return { ran: true, decision: 'dismiss', reason: 'triage_error_fail_closed' };
+    lastTriageByKey.delete(cooldownKey);
+    return { ran: false, decision: 'skipped', reason: 'triage_error_retry' };
   } finally {
     const cur = inFlightByGuild.get(input.guildId) ?? 1;
     if (cur <= 1) inFlightByGuild.delete(input.guildId);

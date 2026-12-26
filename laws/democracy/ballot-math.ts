@@ -73,8 +73,10 @@ export function approvalFromJevChoice(
     };
   }
 
-  if (answer.choice === 'support') return { relevant: true, approvalPct: 100, weight: 1, reason: '賛成（100%）' };
-  if (answer.choice === 'oppose') return { relevant: true, approvalPct: 0, weight: 1, reason: '反対（0%）' };
+  // Choice-only ballots retain their existing binary scoring rule, but the reason
+  // deliberately avoids presenting a categorical answer as calibrated certainty.
+  if (answer.choice === 'support') return { relevant: true, approvalPct: 100, weight: 1, reason: '選択式：賛成（集計上の二値換算）' };
+  if (answer.choice === 'oppose') return { relevant: true, approvalPct: 0, weight: 1, reason: '選択式：反対（集計上の二値換算）' };
   return { relevant: false, approvalPct: null, weight: 0, reason: '無関係（棄権）' };
 }
 

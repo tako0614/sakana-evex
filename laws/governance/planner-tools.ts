@@ -1,3 +1,4 @@
+import { readPublicMessageContext } from '../shared/investigate-tools.js';
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import type { Guild } from 'discord.js';
@@ -13,7 +14,7 @@ import { INITIAL_SERVER_STATUTES } from '../police/statutes.js';
 import { isPrivilegedRole, isPublicTextChannel } from '../shared/discord.js';
 import { executeJapanLawTool, isJapanLawToolName, JAPAN_LAW_TOOLS } from '../shared/japan-law-tools.js';
 import { formatRuleNameJa, safeJsonParse } from '../shared/polity-utils.js';
-import { quarantineReadUntrustedItems } from '../shared/quarantine-reader.js';
+import { quarantineReadUntrustedItems, readQuarantinedPage } from '../shared/quarantine-reader.js';
 import type { ArchiveLawApi } from '../society/archive/api.js';
 import type { AmendmentPlan, GovernanceActionRecord } from './api.js';
 import { observerRoleIdFor } from './brake.js';
@@ -24,7 +25,7 @@ import {
   readPublicDeliberationMessages,
 } from './channels.js';
 import { listChronicleDocs } from './chronicle.js';
-import { listCitizenCourtPetitions, markCourtPetitionRemediated } from './court-intake.js';
+import { listCitizenCourtPetitions } from './court-intake.js';
 import { SERVER_RULE_GUIDE_ITEMS } from './rule-guide.js';
 
 /**
@@ -62,12 +63,14 @@ export const PLANNER_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'read_citizen_contexts',
-      description: '全アクティブ市民のコンテキスト C(u) をページ単位で漏れなく読む（offset/limit、デフォルト30件）。',
+      description: '全アクティブ市民のコンテキストをページで読む。nextOffset があれば offset に渡して続行する。textRemaining がある場合は先に同じ offset と limit=returned、textOffset=nextTextOffset で全項目の本文を読み切ってから次の offset へ進む。',
       parameters: {
         type: 'object',
         properties: {
           offset: { type: 'integer' },
           limit: { type: 'integer' },
+          textOffset: { type: 'integer' },
+          textLimit: { type: 'integer' },
         },
       },
     },
@@ -123,6 +126,14 @@ export const PLANNER_TOOLS: readonly AiToolDefinition[] = [
   {
     type: 'function',
     function: {
+      name: 'read_message_context',
+      description: '検索結果の投稿IDから同じ公開チャンネルの前後と返信先を読む。続きは nextOffset または nextTextOffset を使う。',
+      parameters: { type: 'object', properties: { messageId: { type: 'string' }, offset: { type: 'integer' }, textOffset: { type: 'integer' } }, required: ['messageId'] },
+    },
+  },
+  {
+    type: 'function',
+    function: {
       name: 'read_channel_messages',
       description: '指定した公開チャンネルの直近メッセージを読む。',
       parameters: {
@@ -154,10 +165,10 @@ export const PLANNER_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'read_deliberation_thread',
-      description: '#話し合い の公開議論・改正案スレッドの市民コメントを読む。',
+      description: '#話し合い の公開議論を読む。結果に nextOffset があれば同じ before と offset で続け、textRemaining は同じ offset と nextTextOffset で読む。fetchedCount を読み切ってから nextBefore を before に渡す。',
       parameters: {
         type: 'object',
-        properties: { threadId: { type: 'string' }, limit: { type: 'integer' } },
+        properties: { threadId: { type: 'string' }, limit: { type: 'integer' }, before: { type: 'string' }, offset: { type: 'integer' }, textOffset: { type: 'integer' } },
         required: ['threadId'],
       },
     },
@@ -690,7 +701,7 @@ export function createPlannerToolExecutor(input: {
         return JSON.stringify(p2);
       };
 
-      return wrapUntrustedData('LEGAL_LANDSCAPE', fitLandscapeJson(10_400), 10_800).block;
+      return wrapUntrustedData('LEGAL_LANDSCAPE', fitLandscapeJson(10_400), Infinity).block;
     }
 
     if (isJapanLawToolName(name)) {
@@ -723,22 +734,25 @@ export function createPlannerToolExecutor(input: {
           .filter((d) => d.docKey !== target.docKey)
           .map((d) => ({ docKey: d.docKey, kind: d.kind, title: d.title, chars: d.contentMd.length })),
       };
-      return wrapUntrustedData('CHRONICLE_DOC', JSON.stringify(payload), 10_500).block;
+      return wrapUntrustedData('CHRONICLE_DOC', JSON.stringify(payload), Infinity).block;
     }
 
     if (name === 'read_citizen_contexts') {
       const allActive = democracy ? democracy.listActiveContexts(guildId, 2000) : [];
       const offset = Math.max(0, Math.floor(Number(args.offset ?? 0) || 0));
-      const limit = Math.max(1, Math.min(40, Math.floor(Number(args.limit ?? 30) || 30)));
-      const page = allActive.slice(offset, offset + limit);
-      const filteredBlock = await quarantineReadUntrustedItems({
+      const limit = Math.max(1, Math.min(40, Math.floor(Number(args.limit ?? 20) || 20)));
+      const filtered = await readQuarantinedPage({
         ctx,
         guildId,
-        label: `CITIZEN_CONTEXTS_${offset}_${offset + page.length}`,
-        items: page.map((s) => ({ sourceId: s.userId, text: s.effectiveText })),
+        label: 'CITIZEN_CONTEXTS',
+        items: allActive.map((s) => ({ sourceId: s.userId, text: s.effectiveText })),
+        offset,
+        limit,
+        textOffset: Math.max(0, Math.floor(Number(args.textOffset ?? 0) || 0)),
+        textLimit: typeof args.textLimit === 'number' ? args.textLimit : 900,
         maxOutputChars: 10_000,
       });
-      return `totalActive=${allActive.length} offset=${offset} returned=${page.length} hasMore=${offset + page.length < allActive.length}\n${filteredBlock}`;
+      return `totalActive=${allActive.length} offset=${offset} returned=${filtered.returned} hasMore=${filtered.hasMore} nextOffset=${filtered.nextOffset}\n${filtered.block}`;
     }
 
     if (name === 'search_will') {
@@ -787,6 +801,17 @@ export function createPlannerToolExecutor(input: {
       return wrapUntrustedData('WILL_SLICE', JSON.stringify(sanitizedBuckets), 6000).block;
     }
 
+    if (name === 'read_message_context') {
+      const messageId = String(args.messageId ?? '').trim();
+      if (!messageId) return JSON.stringify({ ok: false, error: '投稿IDが必要です。' });
+      const rows = readPublicMessageContext(ctx, guildId, { messageId, limit: 16, fullText: true });
+      if (!rows.some(m => m.id === messageId)) return JSON.stringify({ ok: false, error: '公開ログで対象を確認できません。' });
+      return quarantineReadUntrustedItems({
+        ctx, guildId, label: 'DISCUSSION_CONTEXT', maxOutputChars: 8900,
+        items: rows.map(m => ({ sourceId: m.authorId, meta: `id=${m.id} ${m.createdAt} reply=${m.replyToMessageId ?? '-'}`, text: m.content })),
+        offset: Number(args.offset) || 0, textOffset: Number(args.textOffset) || 0,
+      });
+    }
     if (name === 'read_channel_messages') {
       const channelId = String(args.channelId ?? '').trim();
       const limit = Math.max(1, Math.min(40, Number(args.limit ?? 20)));
@@ -800,7 +825,7 @@ export function createPlannerToolExecutor(input: {
           const fetched = await ch.messages.fetch({ limit }).catch(() => null);
           if (fetched) {
             for (const m of [...fetched.values()].reverse()) {
-              rawItems.push({ sourceId: m.author.bot ? 'bot' : m.author.id, meta: m.author.bot ? 'bot' : undefined, text: m.content.slice(0, 260) });
+              rawItems.push({ sourceId: m.author.bot ? 'bot' : m.author.id, meta: `id=${m.id}${m.author.bot ? ' bot' : ''}`, text: m.content.slice(0, 260) });
             }
           }
         }
@@ -818,7 +843,7 @@ export function createPlannerToolExecutor(input: {
           for (const r of rows.reverse()) {
             rawItems.push({
               sourceId: Number(r.is_bot) ? 'bot' : String(r.author_id),
-              meta: Number(r.is_bot) ? 'bot' : undefined,
+              meta: `id=${r.message_id}${Number(r.is_bot) ? ' bot' : ''}`,
               text: String(r.content ?? '').slice(0, 260),
             });
           }
@@ -849,7 +874,7 @@ export function createPlannerToolExecutor(input: {
             guildId,
             label: 'ARCHIVE_SEARCH',
             topicHint: query,
-            items: hits.map((r) => ({ sourceId: r.authorId, meta: `ch:${r.channelId}`, text: r.content.slice(0, 220) })),
+            items: hits.map((r) => ({ sourceId: r.authorId, meta: `ch:${r.channelId} id=${r.id}`, text: r.content.slice(0, 220) })),
             maxOutputChars: 5000,
           });
         }
@@ -860,14 +885,14 @@ export function createPlannerToolExecutor(input: {
         const rows = livePubIds
           ? (archDb
               .prepare(
-                `SELECT m.channel_id, m.author_id, m.content FROM messages m
+                `SELECT m.message_id, m.channel_id, m.author_id, m.content FROM messages m
                  WHERE m.guild_id = ? AND m.deleted = 0 AND m.is_bot = 0 AND m.channel_id IN (${livePubIds.map(() => '?').join(',')}) AND m.content LIKE ?
                  ORDER BY m.created_at DESC LIMIT ?`,
               )
               .all(guildId, ...livePubIds, `%${query}%`, limit) as Array<Record<string, unknown>>)
           : (archDb
               .prepare(
-                `SELECT m.channel_id, m.author_id, m.content FROM messages m
+                `SELECT m.message_id, m.channel_id, m.author_id, m.content FROM messages m
                  ${pub.join}
                  WHERE m.guild_id = ? AND m.deleted = 0 AND ${pub.where} AND m.is_bot = 0 AND m.content LIKE ?
                  ORDER BY m.created_at DESC LIMIT ?`,
@@ -878,7 +903,7 @@ export function createPlannerToolExecutor(input: {
           guildId,
           label: 'ARCHIVE_SEARCH',
           topicHint: query,
-          items: rows.map((r) => ({ sourceId: String(r.author_id), meta: `ch:${String(r.channel_id)}`, text: String(r.content ?? '').slice(0, 220) })),
+          items: rows.map((r) => ({ sourceId: String(r.author_id), meta: `ch:${String(r.channel_id)} id=${r.message_id}`, text: String(r.content ?? '').slice(0, 220) })),
           maxOutputChars: 5000,
         });
       } catch {
@@ -909,14 +934,14 @@ export function createPlannerToolExecutor(input: {
         const rows = livePubIds
           ? (archDb
               .prepare(
-                `SELECT m.channel_id, m.author_id, m.content FROM messages m
+                `SELECT m.message_id, m.channel_id, m.author_id, m.content FROM messages m
                  WHERE m.guild_id = ? AND m.deleted = 0 AND m.is_bot = 0 AND m.channel_id IN (${livePubIds.map(() => '?').join(',')}) AND m.created_at >= ?
                  ORDER BY m.created_at DESC LIMIT 3000`,
               )
               .all(guildId, ...livePubIds, sinceMs) as Array<{ channel_id: string; author_id: string; content: string }>)
           : (archDb
               .prepare(
-                `SELECT m.channel_id, m.author_id, m.content FROM messages m
+                `SELECT m.message_id, m.channel_id, m.author_id, m.content FROM messages m
                  ${pub.join}
                  WHERE m.guild_id = ? AND m.deleted = 0 AND ${pub.where} AND m.is_bot = 0 AND m.created_at >= ?
                  ORDER BY m.created_at DESC LIMIT 3000`,
@@ -1015,16 +1040,22 @@ export function createPlannerToolExecutor(input: {
       const threadId = String(args.threadId ?? '').trim();
       if (!threadId) return JSON.stringify({ ok: false, error: 'threadId を指定してください。' });
       const limit = typeof args.limit === 'number' && Number.isFinite(args.limit) ? args.limit : 40;
-      const res = await readPublicDeliberationMessages(ctx, threadId, limit);
+      const before = typeof args.before === 'string' ? args.before : undefined;
+      const offset = Math.max(0, Math.floor(Number(args.offset ?? 0) || 0));
+      const res = await readPublicDeliberationMessages(ctx, threadId, limit, before);
       if (!res.ok) return JSON.stringify({ ok: false, error: res.error ?? 'read failed' });
-      return await quarantineReadUntrustedItems({
+      const filtered = await readQuarantinedPage({
         ctx,
         guildId,
         label: 'PARLIAMENT_DISCUSSION',
         topicHint: `thread:${threadId}`,
-        items: res.messages.map((m) => ({ sourceId: m.authorId, text: m.content })),
+        items: res.messages.map((m) => ({ sourceId: m.authorId, meta: `${new Date(m.createdAtMs).toISOString()} id=${m.id}`, text: m.content })),
+        offset,
+        limit: Math.min(60, Math.max(1, Math.floor(limit))),
+        textOffset: Math.max(0, Math.floor(Number(args.textOffset ?? 0) || 0)),
         maxOutputChars: 5500,
       });
+      return `fetchedCount=${res.messages.length} before=${before ?? 'latest'} nextBefore=${filtered.hasMore ? 'null' : res.nextBefore ?? 'null'} offset=${offset}\n${filtered.block}`;
     }
 
     if (name === 'close_public_deliberation') {
@@ -1061,9 +1092,11 @@ export function createPlannerToolExecutor(input: {
         await closePublicDeliberationThread(ctx, storage, guildId, matchedDelib.deliberationId, 'drafting', `議論を踏まえて改正案「${String(args.title ?? matchedDelib.title)}」の起草へ進みます。`);
       }
       const requestedPetitionId = typeof args.petitionId === 'string' ? args.petitionId.trim() : '';
-      const remediatedPetition = requestedPetitionId
-        ? markCourtPetitionRemediated(ctx, storage, guildId, requestedPetitionId)
-        : false;
+      const linkedPetition = requestedPetitionId
+        ? listCitizenCourtPetitions(storage, guildId).find(
+            (petition) => petition.petitionId === requestedPetitionId && petition.verdict === 'unconstitutional' && petition.remediationPending,
+          )
+        : undefined;
       const plan: AmendmentPlan = {
         kind,
         title: String(args.title ?? '定期法改正').slice(0, 120),
@@ -1071,14 +1104,14 @@ export function createPlannerToolExecutor(input: {
         evidenceSummary: String(args.evidenceSummary ?? reason).slice(0, 600),
         targetPaths,
         ...(matchedDelib ? { deliberationId: matchedDelib.deliberationId, deliberationThreadId: matchedDelib.threadId } : {}),
-        ...(remediatedPetition ? { petitionId: requestedPetitionId } : {}),
+        ...(linkedPetition ? { petitionId: requestedPetitionId } : {}),
       };
       amendmentPlans.push(plan);
       actions.push({
         tool: name,
         target: plan.title,
         ok: true,
-        detail: `改正計画を登録 (${kind}): ${plan.targetPaths.join(', ')}${matchedDelib ? ` [議論連携]` : ''}${remediatedPetition ? ` [違憲是正]` : ''}`,
+        detail: `改正計画を登録 (${kind}): ${plan.targetPaths.join(', ')}${matchedDelib ? ` [議論連携]` : ''}${linkedPetition ? ` [違憲是正候補]` : ''}`,
         atMs: now,
       });
       return JSON.stringify({
@@ -1087,7 +1120,8 @@ export function createPlannerToolExecutor(input: {
         acceptedPaths: plan.targetPaths,
         ignoredPaths: forbidden,
         linkedDeliberationId: matchedDelib?.deliberationId ?? null,
-        remediatedPetitionId: remediatedPetition ? requestedPetitionId : null,
+        linkedPetitionId: linkedPetition?.petitionId ?? null,
+        petitionStillPending: Boolean(linkedPetition),
       });
     }
 

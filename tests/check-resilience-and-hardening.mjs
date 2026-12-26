@@ -3318,6 +3318,7 @@ async function main() {
               const th = {
                 id: tid,
                 parentId: id,
+                type: 11, guild: { roles: { everyone: {} } }, permissionsFor: () => ({ has: () => true }),
                 name: opts.name,
                 appliedTags: opts.appliedTags ?? [],
                 isThread: () => true,
@@ -3829,6 +3830,7 @@ async function main() {
           'get_user_case_history',
           'read_japan_law_article',
           'read_message_context',
+          'read_patrol_message',
           'read_police_rules',
           'search_japan_laws',
         ],
@@ -4331,6 +4333,7 @@ async function main() {
       const patrolGuild = 'g-agent-25';
       const now25 = Date.now();
       const fakeArchive25 = {
+        getPublicMessagesAround: () => fakeArchive25.getRecentPublicMessages(),
         getArchiveDbPath: () => '',
         getRecentPublicMessages: () =>
           Array.from({ length: 6 }, (_, i) => ({
@@ -6038,6 +6041,8 @@ async function main() {
               },
             },
           };
+          // This test moves the clock back from the earlier live-time patrol fixture.
+          storage.setLawKv('police', `patrol_position:${GUILD_ID}`, { at: banNow - 60_000 }, banNow);
           const patrol27Res = await runPatrolArrest(patrolTrialCtx, storage, GUILD_ID, { force: true });
           assert.equal(patrol27Res.casesFiled, 2);
 

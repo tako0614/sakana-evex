@@ -40,6 +40,7 @@ const PARLIAMENT_UNIFIED_TOOLS: readonly AiToolDefinition[] = [
         type: 'object',
         properties: {
           ...proposalTextFields,
+          evidenceSummary: { type: 'string', description: '根拠資料・議論・申立ての要点。確認できた資料と未確認の範囲を分ける。' },
           deliberationId: { type: 'string' },
           petitionId: { type: 'string' },
         },
@@ -130,6 +131,16 @@ export async function runGovernancePlanner(
   };
 
   try {
+    // Put the current institutional state in the first request, including
+    // unresolved rulings even on cycles where no member raised a new issue.
+    const overview = await Promise.all(['inspect_state', 'inspect_legal_landscape'].map(async name => {
+      try {
+        const result = await executeSurveyTool(name, {});
+        return result.length <= 12_000 ? result : `${name} は長いため、ツールで取得してください。`;
+      } catch {
+        return `${name} の取得に失敗しました。必要な資料は再取得してください。`;
+      }
+    }));
     const outcome = await runAgentLoop<string>({
       ctx,
       spec: plannerSpec,
@@ -142,14 +153,14 @@ export async function runGovernancePlanner(
       maxToolOutputChars: 11_000,
       systemPrompt: [
         UNTRUSTED_DATA_SYSTEM_RULE,
-        'コミュニティに必要なルールと機能を見直す。最初に inspect_state と inspect_legal_landscape で制度全体を把握し、白書と市民の方針を確認する。',
+        'コミュニティに必要なルールと機能を見直す。制度の概要を踏まえ、必要な根拠を白書・市民の方針・元の会話から確認する。',
         '未是正の違憲判決を優先する。直近の要望に表れない基本的な法の不足も調べ、現行制度で解決できない問題と変更の影響を示す。',
         '意見が分かれる場合は open_public_deliberation で議論する。既存議案の重複や、要望・是正に基づかない内部保守だけの提案は避ける。',
         'ルールは laws/police/statutes.ts の公開文と判断基準を揃え、対象と対象外を検証する。日本の法令は原文を確認する。',
         '改正が必要なら実装し、git_diff と run_verify で確認して submit_proposal に進む。基本方針の変更は set_policy_direction に記録する。変更不要なら finish_cycle で理由を示す。',
         charterText(),
       ].join('\n\n'),
-      userPrompt: wrapUntrustedData('DELIBERATION_CONTEXT', `審議のきっかけ　${reason}\n現在の基本方針　${currentDirectionText}`, 4000).block,
+      userPrompt: [wrapUntrustedData('DELIBERATION_CONTEXT', `審議のきっかけ　${reason}\n現在の基本方針　${currentDirectionText}`, 4000).block, ...overview].join('\n\n'),
       executeTool: async (name, args) => {
         if (name === 'finish_cycle') {
           const finalSummary = String(args.summary ?? summary).slice(0, 800);
@@ -265,6 +276,7 @@ export async function runGovernancePlanner(
             guildId,
             title,
             summary: propSummary,
+            evidenceSummary: String(args.evidenceSummary ?? '').trim().slice(0, 1200) || undefined,
             baseCommit: ctx.host.activeCommit,
             verifyCommand: options.verifyCommand,
             deliberationId,

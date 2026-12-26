@@ -9,6 +9,7 @@ import type { WatchdogIpcTransport } from '../../host/watchdog/ipc.js';
 import { safeJsonParse } from '../shared/polity-utils.js';
 import type { WebPortalSyncApi } from '../society/web-portal/api.js';
 import type { BrakeOutcome, ProposalRecord } from './api.js';
+import { markCourtPetitionRemediated } from './court-intake.js';
 import { postGovernanceChannelNotice, syncProposalPublicChannels } from './channels.js';
 
 export { postGovernanceChannelNotice };
@@ -192,6 +193,12 @@ async function syncProposalStatus(
     );
 
   const row = storage.polityDb.prepare(`SELECT * FROM proposals WHERE proposal_id = ?`).get(proposalId) as Record<string, unknown> | undefined;
+  // Queuing, passing review and provisional enactment still permit rejection or rollback.
+  if (row && updates.status === 'finalized') {
+    const guildId = String(row.guild_id);
+    const petitionId = storage.getLawKv<string>('governance', `proposal_petition:${guildId}:${proposalId}`);
+    if (petitionId) markCourtPetitionRemediated(ctx, storage, guildId, petitionId);
+  }
   const portal = ctx.services.get<WebPortalSyncApi>('society/web-portal');
   if (row && portal?.isConfigured()) {
     const guildId = String(row.guild_id);

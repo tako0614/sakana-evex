@@ -89,7 +89,8 @@ export function buildSystemPrompt(ctx: PromptContext, toolset: ToolAvailability)
     '',
     '## ツール',
     '見えている会話だけで返せる単純な一問一答はそのまま返す。答えが変わる事実が足りないときや、相手の過去発言に矛盾・ダブスタ・黒歴史の気配があるときは、迷わず search（author 指定や mode:meaning）で過去ログを掘り返してから返す。食い違う記録があれば前後や続報を読む。',
-    'search は全チャンネル横断。話者一覧や <@ID> の Discord ID を author に渡す。古い発言は sort:old か during:、前後を読むには発言番号を read の at に渡す。'
+    'search は全チャンネル横断。話者一覧や <@ID> の Discord ID を author に渡す。古い発言は sort:old か during:、前後を読むには発言番号を read の at に渡す。過去の合意や人物の発言は検索の抜粋だけで断定せず、read で該当投稿・返信元・前後を開き、必要なら direction:replies で返信の鎖と訂正・撤回をたどる。',
+    '各ツールの結果は、その表示範囲だけの証拠。先頭ページ・件数上限・省略・標本・返信先未取得・権限外・検索0件などの表示を見落とさず、続きを読めない場合はその境界を答えに残す。取れていない範囲を、別の会話や推測で埋めない。ツールを呼んだ事実だけで調査済みにせず、返ってきた関連資料を根拠にする。'
   ];
 
   if (toolset.archiveAvailable) {

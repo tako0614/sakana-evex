@@ -29,7 +29,7 @@ import type { SignedHumanAction } from '../../host/physics/types.js';
 import { getReadyDiscordClient, isPublicTextChannel } from '../shared/discord.js';
 import { formatRuleNameJa } from '../shared/polity-utils.js';
 import type { PoliceLawApi } from './api.js';
-import { casePicker } from './case-picker.js';
+import { casePicker, pendingTrialNotice } from './case-picker.js';
 import {
   adjudicateInitialReport,
   adjudicatePrivateDefense,
@@ -555,7 +555,7 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
           await interaction.deferReply({ flags: MessageFlags.Ephemeral });
           const verdict = await api.submitPrivateDefense(targetRow.case_id, userId, defense);
           if (!verdict) {
-            await interaction.editReply({ content: 'この案件はすでに審理中または確定しています。' });
+            await interaction.editReply({ content: pendingTrialNotice(getStorage(), targetRow.case_id, userId) ?? 'この案件はすでに審理中または確定しています。' });
             return;
           }
           const verdictLabel = verdict.status === 'acquitted' ? '無罪判決（解除）' : '有罪確定';
@@ -717,7 +717,7 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
         if (!verdict) {
           await btn
             .editReply({
-              content: 'この案件はすでに審理済みか、期限を過ぎています。',
+              content: pendingTrialNotice(getStorage(), caseId, userId) ?? 'この案件はすでに審理済みか、期限を過ぎています。',
               components: [],
             })
             .catch(() => {});

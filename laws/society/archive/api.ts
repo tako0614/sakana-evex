@@ -5,6 +5,7 @@ export interface ArchivedPublicMessage {
   readonly authorId: string;
   readonly content: string;
   readonly createdAtMs: number;
+  readonly replyToMessageId?: string | null;
 }
 
 export interface ChannelActivityBucket {
@@ -52,6 +53,17 @@ export interface ArchiveLawApi {
   getRecentPublicMessages(
     guildId: string,
     options?: { readonly sinceMs?: number; readonly limit?: number; readonly excludeBots?: boolean },
+  ): ArchivedPublicMessage[];
+  /** Exact, live-public anchor neighborhood; empty when the anchor is unavailable. */
+  getPublicMessagesAround?(
+    guildId: string,
+    messageId: string,
+    options?: { readonly before?: number; readonly after?: number; readonly includeReplyParent?: boolean; readonly excludeBots?: boolean },
+  ): ArchivedPublicMessage[];
+  /** Chronological public-message page. `afterId` is an exclusive (created_at,id) cursor. */
+  getPublicMessagesAfter?(
+    guildId: string,
+    options: { readonly sinceMs: number; readonly afterId?: string; readonly untilMs?: number; readonly limit: number; readonly excludeBots: boolean },
   ): ArchivedPublicMessage[];
   getMessagesInWindow(
     guildId: string,

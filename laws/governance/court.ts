@@ -10,7 +10,8 @@ import {
 } from '../shared/investigate-tools.js';
 import { executeJapanLawTool, isJapanLawToolName, JAPAN_LAW_TOOLS } from '../shared/japan-law-tools.js';
 import { parseJsonFromLlm } from '../shared/polity-utils.js';
-import type { ArchiveLawApi } from '../society/archive/api.js';
+import { readPublicDeliberationMessages } from './channels.js';
+import { PUBLIC_EVIDENCE_TOOLS, publicEvidence } from './review-evidence.js';
 
 export interface JudicialConstitutionalVerdict {
   readonly approved: boolean;
@@ -40,8 +41,12 @@ export function chunkDiffForCourt(diffText: string, maxChunkChars = COURT_MAX_DI
   let current = '';
 
   const pushOversized = (section: string) => {
-    for (let offset = 0; offset < section.length; offset += maxChunkChars) {
-      chunks.push(section.slice(offset, offset + maxChunkChars));
+    let offset = 0;
+    while (offset < section.length) {
+      let end = Math.min(section.length, offset + Math.max(2, maxChunkChars));
+      if (end < section.length && /[\uD800-\uDBFF]/.test(section[end - 1]!)) end--;
+      chunks.push(section.slice(offset, end));
+      offset = end;
     }
   };
 
@@ -119,17 +124,13 @@ const COURT_PATCH_TOOLS: readonly AiToolDefinition[] = [
     },
   },
   {
-    type: 'function',
-    function: {
-      name: 'search_archive',
-      description: '公開ログアーカイブをキーワード検索して事実関係を確認する。',
-      parameters: {
-        type: 'object',
-        properties: { query: { type: 'string' }, limit: { type: 'integer' } },
-        required: ['query'],
-      },
+    type: 'function', function: {
+      name: 'read_proposal_discussion',
+      description: 'この提案に紐づく公開スレッドで賛否・条件・訂正を確認する。次のページは nextBefore を before に渡す。',
+      parameters: { type: 'object', properties: { before: { type: 'string' } } },
     },
   },
+  ...PUBLIC_EVIDENCE_TOOLS,
   ...JAPAN_LAW_TOOLS,
   {
     type: 'function',
@@ -178,6 +179,9 @@ export async function reviewPatchConstitutionality(
     readonly diffText: string;
     readonly testPassed: boolean;
     readonly testSummary: string;
+    readonly evidenceSummary?: string;
+    readonly discussion?: { id: string; threadId: string; title: string; topic: string; outcome?: string | null };
+    readonly ruling?: { id: string; subject: string; verdict: string; summary: string; paths: readonly string[] };
   },
 ): Promise<JudicialConstitutionalVerdict> {
   if (!input.testPassed) {
@@ -189,8 +193,8 @@ export async function reviewPatchConstitutionality(
     };
   }
 
-  let approved = true;
-  let notes = '独立法案評価（憲法整合性・実装品質・安全性）を通過。';
+  let approved = false;
+  let notes = '独立評価に接続できないため、再審査が必要です。';
   let finalConstitutionalRisk: JudicialConstitutionalVerdict['constitutionalRisk'];
   let finalTechnicalRisk: JudicialConstitutionalVerdict['technicalRisk'];
 
@@ -214,11 +218,27 @@ export async function reviewPatchConstitutionality(
 
       // Show chunk 0 upfront; if multi-chunk, require explicit inspection of all chunks before approving
       const seenChunks = new Set<number>([0]);
-      const wrappedChunk0 = wrapUntrustedData(
-        'CANDIDATE_DIFF',
-        `題名: ${input.title}\n要約: ${input.summary}\n変更ファイル: ${input.changedFiles.join(', ')}\nGit diff${chunks.length > 1 ? ` (チャンク 0/${chunks.length} — 残りチャンクは read_diff_chunk で確認すること)` : ''}:\n${chunks[0] ?? ''}`,
-        COURT_MAX_DIFF_CHUNK_CHARS + 1800,
-      );
+      const brief = wrapUntrustedData('PROPOSAL_BRIEF', JSON.stringify({
+        title: input.title, summary: input.summary, changedFiles: input.changedFiles,
+        evidence: input.evidenceSummary || '提案者からの根拠説明なし',
+        discussion: input.discussion, ruling: input.ruling,
+        tests: input.testSummary.slice(0, 1600), testsTruncated: input.testSummary.length > 1600,
+      }), Infinity);
+      const wrappedChunk0 = wrapUntrustedData('CANDIDATE_DIFF', chunks[0] ?? '', Infinity);
+
+      const evaluate = (args: Record<string, unknown>): JudicialConstitutionalVerdict | undefined => {
+        const risk = (x: unknown) => x === 'none' || x === 'caution' || x === 'severe' ? x : undefined;
+        const constitutionalRisk = risk(args.constitutionalRisk);
+        const technicalRisk = risk(args.technicalRisk);
+        if (typeof args.approved !== 'boolean' || typeof args.notes !== 'string' || !args.notes.trim() ||
+            (args.constitutionalRisk !== undefined && !constitutionalRisk) ||
+            (args.technicalRisk !== undefined && !technicalRisk)) return undefined;
+        const pass = args.approved && constitutionalRisk !== 'severe' && technicalRisk !== 'severe';
+        if (pass && seenChunks.size !== chunks.length) return undefined;
+        const caution = pass && (constitutionalRisk === 'caution' || technicalRisk === 'caution');
+        const prefix = caution && !args.notes.includes('要注意') ? '要注意：' : '';
+        return { approved: pass, notes: (prefix + args.notes.trim()).slice(0, 500), constitutionalRisk, technicalRisk };
+      };
 
       try {
         const outcome = await runAgentLoop<JudicialConstitutionalVerdict>({
@@ -227,7 +247,9 @@ export async function reviewPatchConstitutionality(
           domain: 'governance',
           role: 'constitutional_patch_review',
           systemPrompt,
-          userPrompt: `改正区分: ${input.tier}\n総差分チャンク数: ${chunks.length}\n${wrappedChunk0.block}`,
+          userPrompt: `改正区分: ${input.tier}\n${brief.block}\n差分 0（全${chunks.length}件、続きは read_diff_chunk）\n${wrappedChunk0.block}`,
+          decisionTools: ['deliver_patch_verdict'],
+          maxToolOutputChars: 32_000,
           tools: COURT_PATCH_TOOLS,
           maxTurns: MAX_COURT_TURNS,
           maxOutputTokens: 3200,
@@ -238,9 +260,8 @@ export async function reviewPatchConstitutionality(
                 if (!Number.isInteger(idx) || idx < 0 || idx >= chunks.length) {
                   return { output: { ok: false, error: `index は 0..${chunks.length - 1} の範囲で指定してください。` } };
                 }
-                seenChunks.add(idx);
-                const wrapped = wrapUntrustedData('CANDIDATE_DIFF_CHUNK', chunks[idx] ?? '', COURT_MAX_DIFF_CHUNK_CHARS + 400);
-                return { output: { ok: true, index: idx, totalChunks: chunks.length, diff: wrapped.block } };
+                const wrapped = wrapUntrustedData('CANDIDATE_DIFF_CHUNK', chunks[idx] ?? '', Infinity);
+                return { output: `差分 ${idx}（全${chunks.length}件）\n${wrapped.block}`, onPresented: () => { seenChunks.add(idx); } };
               }
               case 'list_files':
                 return { output: { files: safeListPublicRepoFiles(ctx.host.repoDir, typeof args.dir === 'string' ? args.dir : '.') } };
@@ -271,7 +292,7 @@ export async function reviewPatchConstitutionality(
                       )
                       .all(input.guildId, lim) as Array<Record<string, unknown>>)
                   : [];
-                const petitions = storage?.getLawKv<unknown[]>('governance', `court_petitions:${input.guildId}`) ?? [];
+                const petitions = storage?.getLawKv<Array<{subject:string;verdict:string;rulingSummary:string;petitionId:string}>>('governance', `court_petitions:${input.guildId}`) ?? [];
                 return {
                   output: wrapUntrustedData(
                     'PAST_RULINGS',
@@ -284,72 +305,35 @@ export async function reviewPatchConstitutionality(
                         courtApproved: Boolean(r.court_approved),
                         courtNotes: String(r.court_notes ?? '').slice(0, 220),
                       })),
-                      recentCitizenPetitions: Array.isArray(petitions) ? petitions.slice(-lim) : [],
+                      recentCitizenPetitions: Array.isArray(petitions) ? petitions.slice(-lim).map(({ subject, verdict, rulingSummary, petitionId }) => ({ subject, verdict, rulingSummary, petitionId })) : [],
                     }),
-                    7000,
+                    Infinity,
                   ).block,
                 };
               }
-              case 'search_archive': {
-                const archive = ctx.services.get<ArchiveLawApi>('society/archive');
-                const hits = archive
-                  ? archive.searchPublicMessages(input.guildId, String(args.query ?? ''), Math.min(20, typeof args.limit === 'number' ? args.limit : 10))
-                  : [];
-                return {
-                  output: wrapUntrustedData(
-                    'ARCHIVE_SEARCH',
-                    JSON.stringify(
-                      hits.map((m) => ({
-                        channelId: m.channelId,
-                        createdAt: new Date(m.createdAtMs).toISOString().slice(0, 10),
-                        content: m.content.replace(/\s+/g, ' ').slice(0, 200),
-                      })),
-                    ),
-                    5000,
-                  ).block,
-                };
+              case 'read_proposal_discussion': {
+                if (!input.discussion) return { output: { ok: false, error: '公開スレッドとの紐づけがありません。' } };
+                const page = await readPublicDeliberationMessages(ctx, input.discussion.threadId, 12,
+                  typeof args.before === 'string' ? args.before : undefined);
+                if (!page.ok) return { output: { ok: false, error: page.error } };
+                const speakers = new Map<string, number>();
+                const entries = page.messages.map(({ authorId, ...message }) => {
+                  if (!speakers.has(authorId)) speakers.set(authorId, speakers.size + 1);
+                  return { ...message, speaker: speakers.get(authorId) };
+                });
+                return { output: wrapUntrustedData('PROPOSAL_DISCUSSION',
+                  JSON.stringify({ entries, nextBefore: page.nextBefore ?? null }), Infinity).block };
               }
+              case 'search_archive':
+              case 'read_message_context':
+                return { output: publicEvidence(ctx, input.guildId, name, args) };
               case 'deliver_patch_verdict': {
-                const constitutionalRisk =
-                  args.constitutionalRisk === 'none' || args.constitutionalRisk === 'caution' || args.constitutionalRisk === 'severe'
-                    ? args.constitutionalRisk
-                    : undefined;
-                const technicalRisk =
-                  args.technicalRisk === 'none' || args.technicalRisk === 'caution' || args.technicalRisk === 'severe'
-                    ? args.technicalRisk
-                    : undefined;
-                const verdictApproved =
-                  args.approved === true && constitutionalRisk !== 'severe' && technicalRisk !== 'severe';
-                if (verdictApproved && seenChunks.size < chunks.length) {
-                  const missing = Array.from({ length: chunks.length }, (_, i) => i).filter((i) => !seenChunks.has(i));
-                  return {
-                    output: {
-                      ok: false,
-                      error: `未確認の差分チャンクがあります (${missing.join(', ')})。read_diff_chunk で全チャンクを確認してから評価を確定してください。`,
-                    },
-                  };
-                }
-                const rawNotes =
-                  typeof args.notes === 'string' && args.notes.trim()
-                    ? args.notes.trim()
-                    : verdictApproved
-                      ? '憲法・実装とも問題なし。'
-                      : '独立法案評価で差戻しとなりました。';
-                const cautionPrefix =
-                  verdictApproved && constitutionalRisk === 'caution' && !rawNotes.includes('要注意')
-                    ? '要注意：'
-                    : '';
-                const verdictNotes = `${cautionPrefix}${rawNotes}`.slice(0, 500);
-                return {
-                  output: { ok: true, recorded: true },
-                  done: true,
-                  result: {
-                    approved: verdictApproved,
-                    notes: verdictNotes,
-                    ...(constitutionalRisk ? { constitutionalRisk } : {}),
-                    ...(technicalRisk ? { technicalRisk } : {}),
-                  },
-                };
+                const result = evaluate(args);
+                if (result) return { output: { ok: true }, done: true, result };
+                const missing = chunks.map((_, i) => i).filter(i => !seenChunks.has(i));
+                return { output: { ok: false, error: missing.length
+                  ? `未確認の差分 ${missing.join(', ')} を read_diff_chunk で確認してください。`
+                  : '判定・リスク区分・理由を確認してください。' } };
               }
               default:
                 if (isJapanLawToolName(name)) {
@@ -359,11 +343,8 @@ export async function reviewPatchConstitutionality(
             }
           },
           onNoToolCalls: (text) => {
-            const parsed = parseJsonFromLlm<{ approved?: unknown; notes?: unknown }>(text);
-            if (!parsed || typeof parsed.approved !== 'boolean') return undefined;
-            if (parsed.approved && seenChunks.size < chunks.length) return undefined;
-            const note = typeof parsed.notes === 'string' && parsed.notes.trim() ? parsed.notes.trim().slice(0, 500) : notes;
-            return { approved: parsed.approved, notes: note };
+            const parsed = parseJsonFromLlm<Record<string, unknown>>(text);
+            return parsed ? evaluate(parsed) : undefined;
           },
         });
 

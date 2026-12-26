@@ -1,6 +1,8 @@
 import { charterText } from '../shared/charter-text.js';
 import { UNTRUSTED_DATA_SYSTEM_RULE } from '../../host/physics/prompt-guard.js';
 import { safeReadPublicRepoFile } from '../shared/investigate-tools.js';
+import type { LawExecutionContext } from '../../constitution/types.js';
+import type { ArchiveLawApi, ArchivedPublicMessage } from '../society/archive/api.js';
 import { BANNED_WORDS } from './rules.js';
 import { requiredArrestCriterionIndexForRuleId, formatDetailedStatutesForPrompt, formatSingleStatuteForPrompt, resolveStatuteForRuleId, type PoliceStatuteDefinition } from './statutes.js';
 
@@ -75,4 +77,48 @@ export function readRuleFile(repoDir: string, args: Record<string, unknown>) {
   const file = typeof args.file === 'string' && ruleFiles.includes(args.file) ? args.file : 'rules.ts';
   const start = typeof args.startLine === 'number' && Number.isSafeInteger(args.startLine) ? Math.max(1, args.startLine) : 1;
   return safeReadPublicRepoFile(repoDir, `laws/police/${file}`, start, start + 239);
+}
+
+/** Read a case's public conversation by its immutable anchor ID. Never replace a missing anchor with recent chat. */
+export function readAnchoredPublicMessageContext(
+  ctx: LawExecutionContext,
+  guildId: string,
+  messageId: string | null | undefined,
+  options: { readonly before?: number; readonly after?: number; readonly preview?: boolean } = {},
+): { readonly status: 'available' | 'anchor_missing' | 'unavailable'; readonly anchorId: string | null; readonly messages: readonly Record<string, unknown>[] } {
+  const anchorId = String(messageId ?? '').trim();
+  if (!anchorId) return { status: 'anchor_missing', anchorId: null, messages: [] };
+  const archive = ctx.services.get<ArchiveLawApi>('society/archive');
+  if (!archive?.getPublicMessagesAround) return { status: 'unavailable', anchorId, messages: [] };
+  let messages: ArchivedPublicMessage[];
+  try {
+    messages = archive.getPublicMessagesAround(guildId, anchorId, {
+      before: Math.max(0, Math.min(12, Math.floor(options.before ?? 5))),
+      after: Math.max(0, Math.min(12, Math.floor(options.after ?? 5))),
+      includeReplyParent: true,
+      excludeBots: false,
+    });
+  } catch {
+    return { status: 'unavailable', anchorId, messages: [] };
+  }
+  if (!messages.some((message) => message.id === anchorId)) {
+    return { status: 'anchor_missing', anchorId, messages: [] };
+  }
+  return {
+    status: 'available',
+    anchorId,
+    messages: messages.map((message) => ({
+      id: message.id,
+      channelId: message.channelId,
+      authorId: message.authorId,
+      createdAt: new Date(message.createdAtMs).toISOString(),
+      ...(message.replyToMessageId ? { replyToMessageId: message.replyToMessageId } : {}),
+      isAnchor: message.id === anchorId,
+      // The initial brief keeps the actual target intact. Follow-up reads
+      // return complete records and use the shared loop's continuation tool.
+      content: options.preview && message.id !== anchorId ? message.content.slice(0, 240) : message.content,
+      ...(options.preview && message.id !== anchorId && message.content.length > 240
+        ? { omittedChars: message.content.length - 240, readWith: 'read_message_context' } : {}),
+    })),
+  };
 }

@@ -313,7 +313,10 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
       }
       if (req.role === 'optional_auto_draft') {
         const userMsg = req.messages.map((m) => String(m.content ?? '')).join('\n');
-        if (userMsg.includes('おはよう挨拶テスト')) {
+        // Other speakers appear in a separate context block. Only the target's
+        // own sample should determine whether they have expressed a preference.
+        const own = userMsg.split('【選択した公開会話の前後・返信先】')[0];
+        if (own.includes('おはよう挨拶テスト')) {
           return {
             provider: 'openai',
             model: INITIAL_CONSTITUTION.canonicalLawModel.model,

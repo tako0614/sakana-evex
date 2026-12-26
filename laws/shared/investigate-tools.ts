@@ -77,7 +77,7 @@ export function safeReadPublicRepoFile(
   requestedPath: string,
   startLine = 1,
   endLine = 260,
-): { readonly ok: boolean; readonly path?: string; readonly totalLines?: number; readonly content?: string; readonly error?: string } {
+): { readonly ok: boolean; readonly path?: string; readonly totalLines?: number; readonly nextLine?: number; readonly content?: string; readonly error?: string } {
   if (!repoDir || !existsSync(repoDir)) return { ok: false, error: 'リポジトリが利用できません。' };
   const raw = String(requestedPath ?? '').trim().replace(/^\/+/, '').replace(/\\/g, '/');
   if (!raw || raw.includes('\0') || isAbsolute(raw)) return { ok: false, error: '無効なパスです。' };
@@ -100,7 +100,7 @@ export function safeReadPublicRepoFile(
     .slice(start - 1, end)
     .map((line, i) => `${start + i}: ${line}`)
     .join('\n');
-  return { ok: true, path: rel, totalLines: lines.length, content: numbered.slice(0, 10_000) };
+  return { ok: true, path: rel, totalLines: lines.length, content: numbered, ...(end < lines.length ? { nextLine: end + 1 } : {}) };
 }
 
 export function safeSearchPublicRepoCode(
@@ -137,35 +137,47 @@ export function safeSearchPublicRepoCode(
 export function readPublicMessageContext(
   ctx: LawExecutionContext,
   guildId: string,
-  options: { readonly channelId?: string | null; readonly messageId?: string | null; readonly windowMinutes?: number; readonly limit?: number },
-): Array<{ readonly id: string; readonly channelId: string; readonly authorId: string; readonly createdAt: string; readonly content: string }> {
+  options: { readonly channelId?: string | null; readonly messageId?: string | null; readonly windowMinutes?: number; readonly limit?: number; readonly fullText?: boolean },
+): Array<{ readonly id: string; readonly channelId: string; readonly authorId: string; readonly createdAt: string; readonly content: string; readonly replyToMessageId?: string | null }> {
   const archive = ctx.services.get<ArchiveLawApi>('society/archive');
   if (!archive) return [];
 
   const limit = Math.max(1, Math.min(40, options.limit ?? 20));
+  const targetId = options.messageId ? String(options.messageId).trim() : '';
+  const targetCh = options.channelId ? String(options.channelId).trim() : '';
+  if (targetId) {
+    // Anchored retrieval must prove the requested message is present. Never replace an
+    // unavailable/deleted/private anchor with unrelated recent channel traffic.
+    if (!archive.getPublicMessagesAround) return [];
+    // Reserve one slot for the same-channel reply parent returned by the archive API.
+    const neighborSlots = Math.max(0, limit - 2);
+    const before = Math.floor(neighborSlots / 2);
+    const after = neighborSlots - before;
+    const anchored = archive.getPublicMessagesAround(guildId, targetId, {
+      before,
+      after,
+      includeReplyParent: true,
+      excludeBots: false,
+    });
+    if (!anchored.some(m => m.id === targetId && (!targetCh || m.channelId === targetCh))) return [];
+    return anchored.map((m) => ({
+      id: m.id,
+      channelId: m.channelId,
+      authorId: m.authorId,
+      createdAt: new Date(m.createdAtMs).toISOString().slice(0, 19),
+      content: options.fullText ? m.content : m.content.replace(/\s+/g, ' ').slice(0, 320),
+      replyToMessageId: m.replyToMessageId ?? null,
+    }));
+  }
+
   const recent = archive.getRecentPublicMessages(guildId, {
     sinceMs: Math.max(0, ctx.now() - Math.max(1, options.windowMinutes ?? 24 * 60) * 60_000),
     limit: 300,
     excludeBots: false,
   });
 
-  const targetId = options.messageId ? String(options.messageId).trim() : '';
-  const targetCh = options.channelId ? String(options.channelId).trim() : '';
-
   let filtered = recent;
-  if (targetId) {
-    const anchor = recent.find((m) => m.id === targetId);
-    const chId = anchor?.channelId ?? targetCh;
-    if (chId) filtered = recent.filter((m) => m.channelId === chId);
-    const anchorIdx = filtered.findIndex((m) => m.id === targetId);
-    if (anchorIdx >= 0) {
-      const half = Math.floor(limit / 2);
-      const start = Math.max(0, anchorIdx - half);
-      filtered = filtered.slice(start, start + limit);
-    } else {
-      filtered = filtered.slice(-limit);
-    }
-  } else if (targetCh) {
+  if (targetCh) {
     filtered = recent.filter((m) => m.channelId === targetCh).slice(-limit);
   } else {
     filtered = recent.slice(-limit);
@@ -176,7 +188,8 @@ export function readPublicMessageContext(
     channelId: m.channelId,
     authorId: m.authorId,
     createdAt: new Date(m.createdAtMs).toISOString().slice(0, 19),
-    content: m.content.replace(/\s+/g, ' ').slice(0, 320),
+    content: options.fullText ? m.content : m.content.replace(/\s+/g, ' ').slice(0, 320),
+    replyToMessageId: m.replyToMessageId ?? null,
   }));
 }
 

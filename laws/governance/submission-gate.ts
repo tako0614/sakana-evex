@@ -6,9 +6,9 @@ import type { ProposalSandboxSession, SandboxVerifyCommand } from '../../host/wa
 import type { DemocracyLawApi, DeterministicSocialScore } from '../democracy/api.js';
 import type { ProposalRecord } from './api.js';
 import { advanceSingleProposal, persistProposalRecord } from './brake.js';
-import { bindDeliberationThreadToProposal, syncProposalPublicChannels } from './channels.js';
+import { bindDeliberationThreadToProposal, listPublicDeliberations, syncProposalPublicChannels } from './channels.js';
 import { reviewPatchConstitutionality } from './court.js';
-import { markCourtPetitionRemediated } from './court-intake.js';
+import { listCitizenCourtPetitions } from './court-intake.js';
 
 /**
  * Shared Live Proposal Submission Gate (`laws/governance/submission-gate.ts`).
@@ -119,6 +119,7 @@ export async function evaluateAndFinalizeSandboxSubmission(
     readonly verifyCommand?: SandboxVerifyCommand;
     readonly deliberationId?: string;
     readonly petitionId?: string;
+    readonly evidenceSummary?: string;
     readonly attemptNumber: number;
     readonly maxAttempts?: number;
   },
@@ -206,7 +207,18 @@ export async function evaluateAndFinalizeSandboxSubmission(
   const verifyState = session.getLastVerifyState();
 
   // 3. Independent Judicial Constitutional Review Agent (isolated read-only Agent Loop)
+  const discussion = input.deliberationId
+    ? listPublicDeliberations(storage, input.guildId).find(d => d.deliberationId === input.deliberationId && d.guildId === input.guildId)
+    : undefined;
+  const ruling = input.petitionId
+    ? listCitizenCourtPetitions(storage, input.guildId).find(p => p.petitionId === input.petitionId && p.guildId === input.guildId)
+    : undefined;
   const courtVerdict = await reviewPatchConstitutionality(ctx, {
+    evidenceSummary: input.evidenceSummary?.slice(0, 1600),
+    discussion: discussion && { id: discussion.deliberationId, threadId: discussion.threadId,
+      title: discussion.title, topic: discussion.topicSummary, outcome: discussion.closingSummary },
+    ruling: ruling && { id: ruling.petitionId, subject: ruling.subject, verdict: ruling.verdict,
+      summary: ruling.rulingSummary, paths: ruling.recommendedRemediationPaths },
     proposalId: input.proposalId,
     guildId: input.guildId,
     tier,
@@ -394,8 +406,8 @@ export async function evaluateAndFinalizeSandboxSubmission(
   if (input.deliberationId) {
     bindDeliberationThreadToProposal(ctx, storage, input.guildId, input.deliberationId, input.proposalId);
   }
-  if (input.petitionId) {
-    markCourtPetitionRemediated(ctx, storage, input.guildId, input.petitionId);
+  if (ruling?.remediationPending && ruling.verdict === 'unconstitutional') {
+    storage.setLawKv('governance', `proposal_petition:${input.guildId}:${input.proposalId}`, ruling.petitionId, ctx.now());
   }
 
   const baseRecord: ProposalRecord = {

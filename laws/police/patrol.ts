@@ -29,6 +29,10 @@ import { scanRealtimeRiskSignals } from './signals.js';
 const MAX_PATROL_TURNS = 24;
 const MAX_PATROL_CASES = 3;
 const PATROL_USER_DEDUP_WINDOW_MS = 30 * 60_000;
+const PATROL_MAX_MESSAGES_PER_RUN = 160;
+const LEGACY_PATROL_QUERY_LIMIT = 500;
+const PATROL_EXCERPT_CHARS = 180;
+const PATROL_FULL_MESSAGE_CHUNK_CHARS = 4_000;
 
 // The patrol can refer only to statutes that permit prosecution without a prior nudge.
 export const PATROL_RULE_IDS = INITIAL_SERVER_STATUTES
@@ -46,6 +50,22 @@ export const PATROL_TOOLS: readonly AiToolDefinition[] = [
         properties: {
           messageId: { type: 'string', description: '確認したい発言の messageId' },
           limit: { type: 'integer', description: '前後合計の取得件数（最大30）' },
+        },
+        required: ['messageId'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'read_patrol_message',
+      description: '巡回対象として一覧にある投稿の本文を指定範囲で読む。長文は offset を nextOffset に進めて続きを取得する。',
+      parameters: {
+        type: 'object',
+        properties: {
+          messageId: { type: 'string' },
+          offset: { type: 'integer', minimum: 0 },
+          length: { type: 'integer', minimum: 1, maximum: PATROL_FULL_MESSAGE_CHUNK_CHARS },
         },
         required: ['messageId'],
       },
@@ -129,22 +149,39 @@ export async function runPolicePatrol(
   patrolInFlight = true;
   try {
     const now = ctx.now();
-    const cursorKey = `patrol_last_cursor_ms:${guildId}`;
-    const storedCursor = storage.getLawKv<number>('police', cursorKey) ?? 0;
-    const sinceMs = storedCursor > 0 ? storedCursor : Math.max(0, now - INITIAL_CONSTITUTION.patrolIntervalMs);
-
-    const rawRecent = archive.getRecentPublicMessages(guildId, {
-      sinceMs,
-      limit: 80,
-      excludeBots: true,
-    });
-    const recent = rawRecent.filter((m) => m.createdAtMs >= sinceMs && m.content.trim().length >= 4);
+    const cursorKey = `patrol_position:${guildId}`;
+    const cursor = storage.getLawKv<{ at: number; id?: string }>('police', cursorKey);
+    const legacy = storage.getLawKv<number>('police', `patrol_last_cursor_ms:${guildId}`) ?? 0;
+    const sinceMs = cursor?.at ?? (legacy > 0 ? legacy : Math.max(0, now - INITIAL_CONSTITUTION.patrolIntervalMs));
+    // Load an extra row to detect a backlog, but never include it in the committed cursor.
+    const page = archive.getPublicMessagesAfter
+      ? archive.getPublicMessagesAfter(guildId, {
+          sinceMs, afterId: cursor?.id, untilMs: now, limit: PATROL_MAX_MESSAGES_PER_RUN + 1, excludeBots: true,
+        })
+      : archive.getRecentPublicMessages(guildId, { sinceMs, limit: LEGACY_PATROL_QUERY_LIMIT, excludeBots: true });
+    if (!archive.getPublicMessagesAfter && page.length >= LEGACY_PATROL_QUERY_LIMIT) {
+      return { ran: false, skippedReason: 'archive_pagination_unavailable', scannedMessages: 0,
+        casesFiled: 0, actionsTaken: 0, summary: '未確認の発言が残るため、巡回を保留しました。' };
+    }
+    const ordered = page.filter(m => m.createdAtMs <= now && (m.createdAtMs > sinceMs ||
+      (m.createdAtMs === sinceMs && (!cursor?.id || m.id > cursor.id))))
+      .sort((a, b) => a.createdAtMs - b.createdAtMs || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    const hasMore = ordered.length > PATROL_MAX_MESSAGES_PER_RUN;
+    const collected = ordered.slice(0, PATROL_MAX_MESSAGES_PER_RUN);
+    const last = collected.at(-1);
+    const advance = () => {
+      if (last) storage.setLawKv('police', cursorKey, { at: last.createdAtMs, id: last.id }, now);
+    };
+    const recent = collected.filter((m) => m.content.trim().length >= 4);
     const minNew = options.force ? 1 : INITIAL_CONSTITUTION.patrolMinNewMessages;
-    if (recent.length < minNew) {
+    if (!recent.length || (recent.length < minNew && !hasMore)) {
+      // Keep a quiet channel's first few substantive messages for the next sweep.
+      if (!recent.length && last) advance();
+      else if (!cursor && recent.length) storage.setLawKv('police', cursorKey, { at: sinceMs }, now);
       return {
         ran: false,
         skippedReason: 'insufficient_new_messages',
-        scannedMessages: recent.length,
+        scannedMessages: 0,
         casesFiled: 0,
         actionsTaken: 0,
         summary: `新着公開発言 ${recent.length}件（閾値 ${minNew}件未満のためスキップ）`,
@@ -152,10 +189,8 @@ export async function runPolicePatrol(
     }
 
     const msgById = new Map<string, ArchivedPublicMessage>();
-    let maxMsgTs = sinceMs;
     for (const m of recent) {
       msgById.set(m.id, m);
-      if (m.createdAtMs > maxMsgTs) maxMsgTs = m.createdAtMs;
     }
 
     const client = getReadyDiscordClient(ctx);
@@ -172,7 +207,6 @@ export async function runPolicePatrol(
     }
 
     const formattedMsgs = recent
-      .slice(-60)
       .map((m) => {
         const inj = detectPromptInjection(m.content);
         const sig = scanRealtimeRiskSignals({ channelId: m.channelId, content: m.content });
@@ -180,10 +214,13 @@ export async function runPolicePatrol(
         if (inj.flagged) tags.push(`インジェクション候補:${inj.matchedPatterns.join(',')}`);
         if (sig && sig.signalKind !== 'ai-injection') tags.push(`シグナル:${sig.signalKind}`);
         const flagTag = tags.length > 0 ? ` [検知候補:${tags.join(' / ')}]` : '';
-        return `[msgId=${m.id} ch=${chNameById.get(m.channelId) ?? m.channelId} author=${m.authorId}]${flagTag} ${m.content.replace(/\s+/g, ' ').slice(0, 220)}`;
+        const flatContent = m.content.replace(/\s+/g, ' ');
+        const excerpt = flatContent.slice(0, PATROL_EXCERPT_CHARS);
+        const excerptTag = flatContent.length > PATROL_EXCERPT_CHARS ? ` [excerpt ${PATROL_EXCERPT_CHARS}/${flatContent.length}; use read_patrol_message for full text]` : '';
+        return `[msgId=${m.id} ch=${chNameById.get(m.channelId) ?? m.channelId} author=${m.authorId} at=${new Date(m.createdAtMs).toISOString()}${m.replyToMessageId ? ' replyTo=' + m.replyToMessageId : ''}]${flagTag} ${excerpt}${excerptTag}`;
       })
       .join('\n');
-    const wrappedMsgs = wrapUntrustedData('RECENT_PUBLIC_MESSAGES', formattedMsgs, 9000);
+    const wrappedMsgs = wrapUntrustedData('RECENT_PUBLIC_MESSAGES', formattedMsgs, Infinity);
 
     let casesFiled = 0;
     let summary = 'パトロール異常なし（介入不要）。';
@@ -198,7 +235,8 @@ export async function runPolicePatrol(
       maxOutputTokens: 3000,
       maxToolOutputChars: 6000,
       systemPrompt: reviewPrompt('patrol'),
-      userPrompt: `直近の公開発言 ${recent.length} 件を巡回してください。\n【新着公開発言】\n${wrappedMsgs.block}`,
+      userPrompt: `巡回対象の公開発言 ${recent.length} 件を古い順に確認してください。${hasMore ? '1回の処理上限に達したため、続きは次回確認します。' : '未処理分はここまでです。'}本文が excerpt と表示された投稿は read_patrol_message で全文を取得できます。\n【巡回対象】\n${wrappedMsgs.block}`,
+      decisionTools: ['file_patrol_violation', 'finish_patrol'],
       executeTool: async (name, args) => {
         switch (name) {
           case 'read_message_context': {
@@ -209,7 +247,18 @@ export async function runPolicePatrol(
               messageId: messageId || null,
               limit: typeof args.limit === 'number' ? args.limit : 16,
             });
-            return { output: wrapUntrustedData('MESSAGE_CONTEXT', JSON.stringify(around), 5000).block };
+            return { output: wrapUntrustedData('MESSAGE_CONTEXT', JSON.stringify(around), Infinity).block };
+          }
+          case 'read_patrol_message': {
+            const messageId = String(args.messageId ?? '').trim();
+            const msg = msgById.get(messageId);
+            if (!msg) return { output: { ok: false, error: '指定された messageId は今回の巡回対象にありません' } };
+            const offset = Number.isSafeInteger(args.offset) ? Math.max(0, Number(args.offset)) : 0;
+            const requestedLength = Number.isSafeInteger(args.length) ? Number(args.length) : PATROL_FULL_MESSAGE_CHUNK_CHARS;
+            const length = Math.max(1, Math.min(PATROL_FULL_MESSAGE_CHUNK_CHARS, requestedLength));
+            const content = msg.content.slice(offset, offset + length);
+            const nextOffset = offset + content.length;
+            return { output: wrapUntrustedData('PATROL_MESSAGE', JSON.stringify({ messageId, offset, content, complete: nextOffset >= msg.content.length, nextOffset: nextOffset < msg.content.length ? nextOffset : null }), Infinity).block };
           }
           case 'get_user_case_history': {
             const userId = String(args.userId ?? '').trim();
@@ -248,7 +297,8 @@ export async function runPolicePatrol(
             const severity: 'low' | 'medium' | 'high' =
               args.severity === 'high' || args.severity === 'low' ? args.severity : 'medium';
             const reasonText = String(args.reason ?? 'パトロール検知').trim().slice(0, 220);
-            const arrestReason = detentionReason(args.arrestNeeded, ruleId, args.arrestCriterionIndex, args.arrestEvidence, msg.content);
+            const recentEnoughForDetention = msg.createdAtMs >= now - TRIAL_DEFENSE_WINDOW_MS;
+            const arrestReason = detentionReason(args.arrestNeeded && recentEnoughForDetention, ruleId, args.arrestCriterionIndex, args.arrestEvidence, msg.content);
             const arrestNeeded = Boolean(arrestReason);
 
             // Only delete the message immediately before trial when arrest is necessary to stop ongoing harm (and not in dry-run).
@@ -314,7 +364,9 @@ export async function runPolicePatrol(
     });
 
     if (outcome.result) summary = outcome.result;
-    storage.setLawKv('police', cursorKey, maxMsgTs + 1, now);
+    // A written conclusion is not proof that the model completed the patrol; require the explicit finish tool.
+    if (outcome.finishedByTool) advance();
+    else summary = '巡回結果が確定していないため、次回に同じ範囲を確認します。';
     if (casesFiled > 0) {
       ctx.host.auditAppend?.({
         eventType: 'police_patrol_completed',

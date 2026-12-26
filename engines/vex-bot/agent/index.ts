@@ -32,7 +32,7 @@ import { governance, type GovernanceReservation } from './boundary.js';
 import { closeBrowserSandbox } from './browser.js';
 import { failureNotice } from './failure.js';
 import { stripAddressNarration } from './narration.js';
-import { countsAsLookup, lookupGuard } from './lookup.js';
+import { hasUsableLookupResult, lookupGuard } from './lookup.js';
 import { softenUnverifiedQuotes } from './quotes.js';
 import { dropRestartedAnswer } from './repeat.js';
 import { agentConfig, agentEnabled } from './config.js';
@@ -610,6 +610,12 @@ export async function handleAgentRequest(
     const system = buildSystemPrompt(runContext, toolset);
 
     let toolUsed = false;
+    const callTool = toolset.call.bind(toolset);
+    toolset.call = async (name, args, context) => {
+      const output = await callTool(name, args, context);
+      if (hasUsableLookupResult(name, output)) toolUsed = true;
+      return output;
+    };
     const result = await runAgent({
       model,
       guildId: guild.id,
@@ -642,7 +648,7 @@ export async function handleAgentRequest(
       weigh: weighCost,
       // 過去ログなど具体的な事実を聞かれたときだけ、根拠を1回確かめさせる (lookup.ts)。
       ...(!ambient && toolset.definitions.length > 0 ? { validate: lookupGuard({ request, usedTool: () => toolUsed }) } : {}),
-      onToolCall: (name, args) => { if (countsAsLookup(name)) toolUsed = true; thinking.setStatus(toolLabel(name, args)); }
+      onToolCall: (name, args) => { thinking.setStatus(toolLabel(name, args)); }
     });
 
     // image の look は別の 1 回の呼び出しなので、実行の usage には入っていない。実費を足して、その人の上限に数える

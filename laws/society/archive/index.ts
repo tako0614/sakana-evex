@@ -47,6 +47,7 @@ function toLawCommands(): LawCommandSpec[] {
 interface ArchiveSchemaInfo {
   readonly idCol: 'message_id' | 'id';
   readonly botCol: 'is_bot' | 'author_bot' | null;
+  readonly hasReplyTo: boolean;
   readonly hasChannels: boolean;
   readonly hasChannelParentId: boolean;
 }
@@ -66,6 +67,7 @@ function inspectSchema(db: NonNullable<ReturnType<typeof openMessagesDb>>): Arch
   const info: ArchiveSchemaInfo = {
     idCol: cols.has('message_id') ? 'message_id' : 'id',
     botCol: cols.has('is_bot') ? 'is_bot' : cols.has('author_bot') ? 'author_bot' : null,
+    hasReplyTo: cols.has('reply_to'),
     hasChannels,
     hasChannelParentId,
   };
@@ -81,6 +83,7 @@ function mapRows(rows: Array<Record<string, unknown>>): ArchivedPublicMessage[] 
     authorId: String(r.author_id),
     content: String(r.content ?? ''),
     createdAtMs: Number(r.created_at ?? 0),
+    replyToMessageId: r.reply_to == null ? null : String(r.reply_to),
   }));
 }
 
@@ -205,7 +208,7 @@ function queryArchiveMessages(
     params.push(limit);
     const rows = db
       .prepare(
-        `SELECT m.${schema.idCol} AS message_id, m.guild_id, m.channel_id, m.author_id, m.content, m.created_at
+        `SELECT m.${schema.idCol} AS message_id, m.guild_id, m.channel_id, m.author_id, m.content, m.created_at, ${schema.hasReplyTo ? 'm.reply_to' : 'NULL AS reply_to'}
          FROM messages m
          ${pub.joinClause}
          WHERE ${where.join(' AND ')}
@@ -214,6 +217,101 @@ function queryArchiveMessages(
       )
       .all(...params) as Array<Record<string, unknown>>;
     return mapRows(rows).reverse();
+  } catch {
+    return [];
+  }
+}
+
+/** Exact anchor retrieval. Every message, including the anchor and reply parent, passes the
+ * same public-channel and deleted-message predicates used by other Polity archive reads. */
+function queryPublicMessagesAround(
+  storage: PolityStorage | null,
+  guildId: string,
+  messageId: string,
+  options: { before?: number; after?: number; includeReplyParent?: boolean; excludeBots?: boolean } = {},
+): ArchivedPublicMessage[] {
+  const db = openMessagesDb(storage);
+  const anchorId = String(messageId ?? '').trim();
+  if (!db || !guildId || !anchorId) return [];
+  try {
+    const schema = inspectSchema(db);
+    const pub = buildPublicChannelSql(guildId, schema, 'm.channel_id');
+    if (pub.impossible) return [];
+    const replySelect = schema.hasReplyTo ? 'm.reply_to' : 'NULL AS reply_to';
+    const botClause = options.excludeBots && schema.botCol ? `AND (m.${schema.botCol} IS NULL OR m.${schema.botCol} = 0)` : '';
+    const select = `SELECT m.${schema.idCol} AS message_id, m.guild_id, m.channel_id, m.author_id, m.content, m.created_at, ${replySelect}
+      FROM messages m ${pub.joinClause}
+      WHERE m.guild_id = ? AND m.${schema.idCol} = ? AND m.deleted = 0 ${botClause} AND ${pub.whereClause}`;
+    const anchorRow = db.prepare(select).get(guildId, anchorId, ...pub.params) as Record<string, unknown> | undefined;
+    if (!anchorRow) return [];
+    const anchor = mapRows([anchorRow])[0]!;
+    const before = Math.max(0, Math.min(100, Math.floor(options.before ?? 5)));
+    const after = Math.max(0, Math.min(100, Math.floor(options.after ?? 5)));
+    const channelPub = pub;
+    const neighborSelect = (direction: 'before' | 'after', count: number) => {
+      if (count === 0) return [] as ArchivedPublicMessage[];
+      const op = direction === 'before' ? '<' : '>';
+      const order = direction === 'before' ? 'DESC' : 'ASC';
+      const rows = db.prepare(
+        `SELECT m.${schema.idCol} AS message_id, m.guild_id, m.channel_id, m.author_id, m.content, m.created_at, ${schema.hasReplyTo ? 'm.reply_to' : 'NULL AS reply_to'}
+         FROM messages m ${channelPub.joinClause}
+         WHERE m.guild_id = ? AND m.channel_id = ? AND m.deleted = 0 ${botClause} AND ${channelPub.whereClause}
+           AND (m.created_at ${op} ? OR (m.created_at = ? AND m.${schema.idCol} ${op} ?))
+         ORDER BY m.created_at ${order}, m.${schema.idCol} ${order} LIMIT ?`,
+      ).all(guildId, anchor.channelId, ...channelPub.params, anchor.createdAtMs, anchor.createdAtMs, anchor.id, count) as Array<Record<string, unknown>>;
+      const mapped = mapRows(rows);
+      return direction === 'before' ? mapped.reverse() : mapped;
+    };
+    const results = [...neighborSelect('before', before), anchor, ...neighborSelect('after', after)];
+    if (options.includeReplyParent && anchor.replyToMessageId && schema.hasReplyTo) {
+      const parentRow = db.prepare(
+        `SELECT m.${schema.idCol} AS message_id, m.guild_id, m.channel_id, m.author_id, m.content, m.created_at, m.reply_to
+         FROM messages m ${channelPub.joinClause}
+         WHERE m.guild_id = ? AND m.${schema.idCol} = ? AND m.channel_id = ? AND m.deleted = 0 ${botClause} AND ${channelPub.whereClause} LIMIT 1`,
+      ).get(guildId, anchor.replyToMessageId, anchor.channelId, ...channelPub.params) as Record<string, unknown> | undefined;
+      if (parentRow) {
+        const parent = mapRows([parentRow])[0]!;
+        if (!results.some((message) => message.id === parent.id)) results.push(parent);
+      }
+    }
+    return results.sort((a, b) => a.createdAtMs - b.createdAtMs || a.id.localeCompare(b.id));
+  } catch {
+    return [];
+  }
+}
+
+/** Stable ASC page over public messages, using an exclusive (created_at,id) cursor. */
+function queryPublicMessagesAfter(
+  storage: PolityStorage | null,
+  guildId: string,
+  options: { sinceMs: number; afterId?: string; untilMs?: number; limit: number; excludeBots: boolean },
+): ArchivedPublicMessage[] {
+  const db = openMessagesDb(storage);
+  if (!db || !guildId || !Number.isFinite(options.sinceMs)) return [];
+  try {
+    const schema = inspectSchema(db);
+    const pub = buildPublicChannelSql(guildId, schema, 'm.channel_id');
+    if (pub.impossible) return [];
+    const where = ['m.guild_id = ?', 'm.deleted = 0', 'm.created_at >= ?', pub.whereClause];
+    const params: unknown[] = [guildId, options.sinceMs, ...pub.params];
+    if (options.untilMs !== undefined) {
+      where.push('m.created_at <= ?');
+      params.push(options.untilMs);
+    }
+    const afterId = String(options.afterId ?? '').trim();
+    if (afterId) {
+      where.push('(m.created_at > ? OR (m.created_at = ? AND m.' + schema.idCol + ' > ?))');
+      params.push(options.sinceMs, options.sinceMs, afterId);
+    }
+    if (options.excludeBots && schema.botCol) where.push(`(m.${schema.botCol} IS NULL OR m.${schema.botCol} = 0)`);
+    const limit = Math.max(1, Math.min(500, Math.floor(options.limit)));
+    const rows = db.prepare(
+      `SELECT m.${schema.idCol} AS message_id, m.guild_id, m.channel_id, m.author_id, m.content, m.created_at, ${schema.hasReplyTo ? 'm.reply_to' : 'NULL AS reply_to'}
+       FROM messages m ${pub.joinClause}
+       WHERE ${where.join(' AND ')}
+       ORDER BY m.created_at ASC, m.${schema.idCol} ASC LIMIT ?`,
+    ).all(...params, limit) as Array<Record<string, unknown>>;
+    return mapRows(rows);
   } catch {
     return [];
   }
@@ -719,6 +817,8 @@ export function createArchiveLaw(): LawModule<ArchiveLawApi> {
   const api: ArchiveLawApi = {
     getArchiveDbPath: () => storageRef?.paths.archiveDbPath ?? (process.env.ARCHIVE_DB_PATH ?? 'archive.sqlite'),
     getRecentPublicMessages: (guildId, options) => queryArchiveMessages(storageRef, guildId, options),
+    getPublicMessagesAround: (guildId, messageId, options) => queryPublicMessagesAround(storageRef, guildId, messageId, options),
+    getPublicMessagesAfter: (guildId, options) => queryPublicMessagesAfter(storageRef, guildId, options),
     getMessagesInWindow: (guildId, startMs, endMs, options) =>
       queryArchiveMessages(storageRef, guildId, { sinceMs: startMs, untilMs: endMs, ...options }),
     searchPublicMessages: (guildId, keyword, limit = 50) =>

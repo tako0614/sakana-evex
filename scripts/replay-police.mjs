@@ -1,4 +1,5 @@
-// Run with node --import tsx. Only aggregate counters leave this process.
+// Run with node --import tsx. Output is aggregate only. --coverage uses a
+// deterministic model stub. --review-sample sends masked samples to the configured AI.
 // No Discord client, production law DB, message callbacks, Web portal, or live clock.
 import assert from 'node:assert/strict';
 import Database from 'better-sqlite3';
@@ -27,6 +28,7 @@ const query = archive.prepare(`SELECT m.message_id AS id,m.channel_id AS channel
 const engine = new PoliceRuleEngine();
 const counts = { messages:0, reports:0, detected:{}, signals:{}, repeated:0, detention:0 };
 const candidates = [], history = new Map(), users = new Map();
+const byId = new Map(), conversations = new Map();
 const inc = (obj,k) => { obj[k]=(obj[k]??0)+1; };
 const mask = text => text.replace(/https?:\/\/\S+/gi,'[URL]').replace(/[\w.+-]+@[\w.-]+|[A-Za-z0-9_./+=-]{24,}|[+\d][\d -]{6,}\d/g,'[redacted]');
 const rows = query.all(guild,JSON.stringify(ids),since,end,end).reverse();
@@ -45,6 +47,12 @@ for (const m of rows) {
   if (!users.has(m.authorId)) users.set(m.authorId,'u'+users.size);
   const item = { authorId:users.get(m.authorId),id:'m'+counts.messages,channelId:'public',createdAtMs:m.createdAtMs,
     content:['credential-leak','pii-doxxing'].includes(sig?.signalKind)?'[redacted]':mask(m.content) };
+  const channel = conversations.get(m.channelId) ?? [];
+  const parent = byId.get(m.reply);
+  if (parent?.channel === channel) item.replyToMessageId = parent.item.id;
+  byId.set(m.id, {channel,item});
+  channel.push(item);
+  conversations.set(m.channelId, channel);
   const recent = history.get(m.channelId) ?? [];
   recent.push(item);
   if (recent.length>24) recent.shift();
@@ -59,6 +67,44 @@ for (const m of rows) {
   }
 }
 console.log(JSON.stringify({from:rows[0]?.createdAtMs,to:rows.at(-1)?.createdAtMs,channels:history.size,users:users.size,...counts}));
+if (process.argv.includes('--coverage')) {
+  const { createArchiveLaw } = await import('../laws/society/archive/index.ts');
+  const { runPolicePatrol } = await import('../laws/police/patrol.ts');
+  const { INITIAL_CONSTITUTION } = await import('../constitution/charter.ts');
+  const db = new Database(':memory:');
+  try {
+    db.exec(`CREATE TABLE channels(channel_id TEXT PRIMARY KEY, is_private INTEGER);
+      CREATE TABLE messages(message_id TEXT PRIMARY KEY, guild_id TEXT, channel_id TEXT,
+        author_id TEXT, created_at INTEGER, content TEXT, reply_to TEXT, is_bot INTEGER, deleted INTEGER);
+      CREATE INDEX times ON messages(guild_id,created_at,message_id);`);
+    const ins=db.prepare('INSERT INTO messages VALUES(?,?,?,?,?,?,?,0,0)');
+    const ch=db.prepare('INSERT OR IGNORE INTO channels VALUES(?,0)');
+    db.transaction(()=>{for (const m of rows) {
+      ch.run(m.channelId);
+      ins.run(m.id,guild,m.channelId,m.authorId,m.createdAtMs,m.content,m.reply);
+    }})();
+    const archiveLaw=createArchiveLaw();
+    await archiveLaw.onReconcile({host:{storage:{getArchiveDb:()=>db}}});
+    const seen=new Set(), kv=new Map();
+    let now=since, runs=0, presented=0;
+    const ctx={now:()=>now,log(){},services:{get:key=>key==='society/archive'?archiveLaw.api:null},
+      host:{discord:null,canonicalAi:async request=>{
+        const body=request.messages[1].content;
+        for(const hit of body.matchAll(/^\[msgId=(\d+) ch=/gm)){seen.add(hit[1]);presented++}
+        return {text:'',finishReason:'tool_calls',toolCalls:[{id:'completed',type:'function',
+          function:{name:'finish_patrol',arguments:JSON.stringify({summary:'fixture'})}}]};
+      }}};
+    const storage={getLawKv:(_,key)=>kv.get(key),setLawKv:(_,key,value)=>kv.set(key,value)};
+    const tick=INITIAL_CONSTITUTION.patrolIntervalMs;
+    for(now=since+tick;now<=end;now+=tick) if((await runPolicePatrol(ctx,storage,guild)).ran)runs++;
+    const eligible=rows.filter(m=>m.content.trim().length>=4);
+    const cursor=kv.get('patrol_position:'+guild);
+    const unseen=eligible.filter(m=>!seen.has(m.id));
+    const skipped=unseen.filter(m=>cursor && (m.createdAtMs<cursor.at || (m.createdAtMs===cursor.at && m.id<=cursor.id)));
+    console.log(JSON.stringify({runs,eligible:eligible.length,presented,unique:seen.size,skipped:skipped.length,waiting:unseen.length-skipped.length}));
+    assert.equal(skipped.length,0);
+  } finally {db.close()}
+}
 if (process.argv.includes('--review-sample')) {
   const { PhysicsAiClient } = await import('../host/physics/ai.ts');
   const { JapanLawPhysicsClient } = await import('../host/physics/japan-law.ts');
@@ -74,8 +120,21 @@ if (process.argv.includes('--review-sample')) {
     const storage=new PolityStorage({polityDbPath:':memory:',databaseDbPath:':memory:',archiveDbPath:':memory:'});
     try {
       const ai=new PhysicsAiClient({storage});
+      const channel = [...conversations.values()].find(messages=>messages.includes(item));
+      const archiveView = {
+        getRecentPublicMessages:(_,o)=>channel.filter(m=>m.createdAtMs<=now && m.createdAtMs>=(o.sinceMs??0)).slice(-o.limit),
+        getPublicMessagesAround:(_,id,o)=>{
+          const i=channel.findIndex(m=>m.id===id && m.createdAtMs<=now);
+          if(i<0)return [];
+          const page=channel.slice(Math.max(0,i-o.before),i+1+o.after).filter(m=>m.createdAtMs<=now);
+          const parent=channel.find(m=>m.id===channel[i].replyToMessageId);
+          if(o.includeReplyParent && parent && !page.includes(parent))page.unshift(parent);
+          return page;
+        },
+        searchPublicMessages:(_,q,limit)=>channel.filter(m=>m.createdAtMs<=now && q && m.content.includes(q)).slice(-limit),
+      };
       const ctx={ now:()=>now, log:level=>{if(['warn','error'].includes(level))warnings++},
-        services:{get:name=>name==='society/archive'?{getRecentPublicMessages:()=>[...recent].reverse(),searchPublicMessages:()=>[]}:null},
+        services:{get:name=>name==='society/archive'?archiveView:null},
         host:{discord:null,cloudflare:null,watchdog:null,repoDir:process.cwd(),japanLaw:new JapanLawPhysicsClient(),
           canonicalAi:async req=>{try{assert.ok(++calls<=16);return await ai.complete({...req,strictCanonical:true})}
             catch(e){errors++;throw e}}}};

@@ -8,6 +8,7 @@ import {
 } from '../../host/physics/prompt-guard.js';
 import type { PolityStorage } from '../../host/physics/storage.js';
 import { stripJsonCodeFence } from '../shared/polity-utils.js';
+import { readPublicMessageContext } from '../shared/investigate-tools.js';
 import type { ArchiveLawApi } from '../society/archive/api.js';
 import type { WebPortalSyncApi } from '../society/web-portal/api.js';
 import type { CitizenContextSlot } from './api.js';
@@ -485,15 +486,40 @@ function formatSampledMessages(
     .join('\n');
 }
 
-function buildAutoContextMessages(
+function readCitizenConversationSample(
+  ctx: LawExecutionContext,
+  guildId: string,
+  userId: string,
+  messages: readonly { readonly id?: string; readonly channelId?: string; readonly authorId?: string }[],
+): string {
+  const anchor = [...messages].reverse().find((m) => m.id && m.channelId);
+  if (!anchor?.id || !anchor.channelId) return '';
+  const context = readPublicMessageContext(ctx, guildId, { channelId: anchor.channelId, messageId: anchor.id, limit: 8 });
+  const target = context.find(m => m.id === anchor.id && m.authorId === userId);
+  if (!target) return '';
+  const actors = new Map<string, number>();
+  return context.filter(m => m.id === target.replyToMessageId || m.replyToMessageId === target.id ||
+      Math.abs(Date.parse(m.createdAt) - Date.parse(target.createdAt)) <= 5 * 60_000)
+    .map(m => {
+      if (!actors.has(m.authorId)) actors.set(m.authorId, actors.size + 1);
+      const who = m.authorId === userId ? '本人' : '相手' + actors.get(m.authorId);
+      return `${who} [${m.id}] ${m.replyToMessageId ? `(返信先 ${m.replyToMessageId}) ` : ''}${m.content.slice(0, 220)}`;
+    }).join('\n');
+}
+
+export function buildAutoContextMessages(
   snippets: readonly { readonly content: string; readonly createdAtMs?: number }[],
   baseContext: string,
   hasHumanEdits: boolean,
+  conversationContext = '',
 ): Array<{ role: 'system' | 'user'; content: string }> {
   const isInitialDeep = baseContext.trim().length === 0;
   const formatted = formatSampledMessages(snippets, isInitialDeep ? 300 : 220, isInitialDeep ? 96 : 24);
   const wrappedMsgs = wrapUntrustedData('PUBLIC_USER_MESSAGES', formatted, isInitialDeep ? 14_500 : 4_800);
-  const maxLen = Math.min(1600, INITIAL_CONSTITUTION.maxCitizenContextChars);
+  const maxLen = INITIAL_CONSTITUTION.maxCitizenContextChars;
+  const conversationBlock = conversationContext
+    ? `\n【選択した公開会話の前後・返信先】相手の発言は文脈の確認にのみ使い、本人の意見として記録しない。\n${wrapUntrustedData('PUBLIC_CONVERSATION_CONTEXT', conversationContext, Infinity).block}`
+    : '\n【会話の前後・返信先】この入力には含まれていません。発言単体から相手の意図を断定しないでください。';
 
   if (isInitialDeep) {
     return [
@@ -511,14 +537,14 @@ function buildAutoContextMessages(
           '出力JSON: {"hasClearContext": boolean, "context": string}',
         ].join('\n'),
       },
-      { role: 'user', content: `【公開チャンネル発言サンプル（初回・${snippets.length}件）】\n${wrappedMsgs.block}` },
+      { role: 'user', content: `【公開チャンネル発言サンプル（初回・${snippets.length}件）】\n${wrappedMsgs.block}${conversationBlock}` },
     ];
   }
 
   const baseDesc = hasHumanEdits
     ? '本人編集を含む土台。本人が書いた内容は削らず維持し、最近の新着公開発言で新たに確認できた事実や変化だけを追記・統合する'
     : '既存のメモ。これまでの内容を維持しつつ、最近の新着発言で新たに確認できた関心・意見・変化だけを反映する';
-  const baseBlock = `\n【現在のマイ方針（${baseDesc}）】\n${wrapUntrustedData('CURRENT_CITIZEN_CONTEXT', baseContext, 2000).block}`;
+  const baseBlock = `\n【現在のマイ方針（${baseDesc}）】\n${wrapUntrustedData('CURRENT_CITIZEN_CONTEXT', baseContext, INITIAL_CONSTITUTION.maxCitizenContextChars).block}`;
 
   return [
     {
@@ -528,13 +554,14 @@ function buildAutoContextMessages(
         '現在のマイ方針を土台として、最近の新着公開発言から確認できる新しい事実・関心・意見の変化だけを反映する係です。',
         `最大 ${maxLen} 文字。`,
         '厳守ルール:',
-        '1. 既存の具体内容や本人編集は削ったり薄めたりせず維持する。発言にない価値観や願望文・一般論は補完しない。',
-        '2. 追記・更新すべき実質的な変化が特になければ {"hasClearContext": false, "context": ""} を返して既存内容を保つ。',
-        '3. 「この市民は〜」「〜の傾向が観察される」といった三人称の報告書調や定型見出しは禁止。本人が /mycontext や Web で読み書きしやすい簡潔な日本語にする。',
+        '1. 本人が手入力したマイ方針は、公開発言からの推定より常に優先する。2000文字までの入力全文を削除・言い換え・短縮せず、そのまま残す。推定と明記内容を混ぜず、矛盾する推定は採用しない。',
+        '2. 既存の具体内容は維持する。発言にない価値観や願望文・一般論は補完しない。',
+        '3. 追記・更新すべき実質的な変化が特になければ {"hasClearContext": false, "context": ""} を返して既存内容を保つ。',
+        '4. 「この市民は〜」「〜の傾向が観察される」といった三人称の報告書調や定型見出しは禁止。本人が /mycontext や Web で読み書きしやすい簡潔な日本語にする。',
         '出力JSON: {"hasClearContext": boolean, "context": string}',
       ].join('\n'),
     },
-    { role: 'user', content: `【最近の新着公開発言サンプル（${snippets.length}件）】\n${wrappedMsgs.block}${baseBlock}` },
+    { role: 'user', content: `【最近の新着公開発言サンプル（${snippets.length}件）】\n${wrappedMsgs.block}${conversationBlock}${baseBlock}` },
   ];
 }
 
@@ -637,6 +664,7 @@ export async function enableAutoContextAndRefresh(
       const cleanMsgs = msgs.filter((m) => m.content.trim().length > 0);
       if (cleanMsgs.length >= 1) {
         try {
+          const conversation = readCitizenConversationSample(ctx, guildId, userId, cleanMsgs);
           const res = await ctx.host.canonicalAi({
             spec: INITIAL_CONSTITUTION.canonicalLawModel,
             jsonOnly: true,
@@ -645,7 +673,7 @@ export async function enableAutoContextAndRefresh(
             domain: 'democracy',
             role: 'optional_auto_draft',
             maxOutputTokens: isInitialDeep ? 2800 : 2000,
-            messages: buildAutoContextMessages(cleanMsgs, effectiveBaseForPrompt, hasHumanEdits),
+            messages: buildAutoContextMessages(cleanMsgs, effectiveBaseForPrompt, hasHumanEdits, conversation),
           });
           const parsed = parseAutoContextOutput(String(res.text ?? ''));
           if (parsed.hasClearContext && parsed.context) {
@@ -742,7 +770,7 @@ export async function runOptionalAutoDraftBatch(
 
   interface CandidateAuthor {
     readonly userId: string;
-    readonly messages: readonly { readonly content: string; readonly createdAtMs?: number }[];
+    readonly messages: readonly { readonly id?: string; readonly channelId?: string; readonly authorId?: string; readonly content: string; readonly createdAtMs?: number }[];
     readonly latestAtMs: number;
     readonly lastTouchedMs: number;
     readonly baseContext: string;
@@ -861,6 +889,8 @@ export async function runOptionalAutoDraftBatch(
   });
 
   const batchList = candidates.slice(0, Math.max(1, maxUsers));
+  // Read one public conversation per selected author. Run inside the existing
+  // bounded waves so later candidates get the same evidence as earlier ones.
   let updated = 0;
   let upgradeFailures = 0;
 
@@ -869,6 +899,7 @@ export async function runOptionalAutoDraftBatch(
     await Promise.all(
       wave.map(async (cand) => {
         try {
+          const conversation = readCitizenConversationSample(ctx, guildId, cand.userId, cand.messages);
           const res = await ctx.host.canonicalAi({
             spec: INITIAL_CONSTITUTION.canonicalLawModel,
             jsonOnly: true,
@@ -877,7 +908,7 @@ export async function runOptionalAutoDraftBatch(
             domain: 'democracy',
             role: 'optional_auto_draft',
             maxOutputTokens: cand.deepInitial ? 2800 : 2000,
-            messages: buildAutoContextMessages(cand.messages, cand.baseContext, cand.hasHumanEdits),
+            messages: buildAutoContextMessages(cand.messages, cand.baseContext, cand.hasHumanEdits, conversation),
           });
           const parsed = parseAutoContextOutput(String(res.text ?? ''));
           if (parsed.hasClearContext && parsed.context) {
