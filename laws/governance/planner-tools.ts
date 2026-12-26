@@ -603,7 +603,7 @@ export function createPlannerToolExecutor(input: {
         )
         .all(guildId) as Array<Record<string, unknown>>;
       const recentProposalsDetailed = recentProposalRows.map((p) => {
-        const score = safeJsonParse<{ approvalRatePct?: number; supportCount?: number; opposeCount?: number }>(
+        const score = safeJsonParse<{ totalActiveCitizens?: number; approvalRatePct?: number; supportCount?: number; opposeCount?: number }>(
           String(p.social_score_json ?? ''),
           {},
         );
@@ -613,7 +613,7 @@ export function createPlannerToolExecutor(input: {
           status: String(p.status),
           title: String(p.title),
           courtApproved: Boolean(p.court_approved),
-          approvalRatePct: typeof score.approvalRatePct === 'number' ? score.approvalRatePct : null,
+          approvalRatePct: score.totalActiveCitizens !== 0 && typeof score.approvalRatePct === 'number' ? score.approvalRatePct : null,
           supportCount: typeof score.supportCount === 'number' ? score.supportCount : null,
           opposeCount: typeof score.opposeCount === 'number' ? score.opposeCount : null,
           courtNotes: String(p.court_notes ?? '').slice(0, 140),

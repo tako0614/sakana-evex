@@ -103,6 +103,10 @@ export const INITIAL_SERVER_STATUTES: readonly PoliceStatuteDefinition[] = [
       japanLawVerifyRequired: true,
     },
     detectorRuleIds: [
+      'signal/credential-leak',
+      'signal/pii-doxxing',
+      'signal/attack-or-illegal',
+      'signal/suspicious-scam-lure',
       'police/japan-law-compliance',
       'police/phishing-scam-link',
       'police/patrol-illegal',
@@ -154,6 +158,7 @@ export const INITIAL_SERVER_STATUTES: readonly PoliceStatuteDefinition[] = [
       japanLawVerifyRequired: false,
     },
     detectorRuleIds: [
+      'signal/od-or-drugs',
       'police/no-od-drugs',
       'police/patrol-od',
       'police/self-harm-or-overdose',
@@ -255,6 +260,7 @@ export const INITIAL_SERVER_STATUTES: readonly PoliceStatuteDefinition[] = [
       japanLawVerifyRequired: false,
     },
     detectorRuleIds: [
+      'signal/ai-injection',
       'police/ai-safety',
       'police/patrol-injection',
     ],
@@ -294,10 +300,11 @@ export const INITIAL_SERVER_STATUTES: readonly PoliceStatuteDefinition[] = [
       firstOffense: '原則は非処罰（#宣伝 への案内のみ）。案内後も執拗に繰り返す場合のみ刑務所 30分〜3時間',
       severeOrRepeat: '連続ばらまき・業者スパム化した場合は第3条（スパム）として 6時間〜24時間',
       indefiniteEligible: false,
-      maxFiniteMinutes: 24 * 60,
+      maxFiniteMinutes: 3 * 60,
       japanLawVerifyRequired: false,
     },
     detectorRuleIds: [
+      'signal/off-channel-promo',
       'police/sharing-and-promotion',
     ],
     detectionSummary:
@@ -328,6 +335,19 @@ export function resolveStatuteForRuleId(ruleId: string): PoliceStatuteDefinition
   return STATUTE_BY_DETECTOR_RULE_ID.get(key) ?? getStatuteById(key);
 }
 
+/** Returns the statute's required allowArrestWhen criterion index for a detector, if any. */
+export function requiredArrestCriterionIndexForRuleId(ruleId: string): 1 | 2 | undefined {
+  const key = String(ruleId ?? '').trim();
+  if (key === 'police/phishing-scam-link') return 2;
+  return resolveStatuteForRuleId(key)?.id === 'anti-spam-harassment' ? 1 : undefined;
+}
+
+/** Type guard for tool/model-supplied arrest criterion indices bound to a known detector. */
+export function isRequiredArrestCriterionIndex(ruleId: string, value: unknown): value is 1 | 2 {
+  const required = requiredArrestCriterionIndexForRuleId(ruleId);
+  return required !== undefined && value === required;
+}
+
 type StatuteView = 'full' | 'investigation' | 'trial';
 
 export function formatSingleStatuteForPrompt(statute: PoliceStatuteDefinition, view: StatuteView = 'full'): string {
@@ -344,7 +364,10 @@ export function formatSingleStatuteForPrompt(statute: PoliceStatuteDefinition, v
     lines.push('日本国法令API条文確認必須。read_japan_law_article で該当条文の本文を確認し、理由に法令名・条番号を記す。');
   }
   if (view !== 'trial' && !guidance) {
-    lines.push(`仮拘束の条件　${arrestCriteria.allowArrestWhen.join(' / ')}`,
+    const numberedArrestCriteria = arrestCriteria.allowArrestWhen
+      .map((criterion, index) => `${index + 1}. ${criterion}`)
+      .join('\n');
+    lines.push(`仮拘束の条件（番号で指定）\n${numberedArrestCriteria}`,
       `仮拘束の禁止　${arrestCriteria.forbidArrestWhen.join(' / ')}`);
   }
   if (view !== 'investigation') {

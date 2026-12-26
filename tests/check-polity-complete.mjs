@@ -543,11 +543,11 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
     const policeApi = runtime.getService('police');
     const kase = await policeApi.fileCase({
       guildId: GUILD_ID,
-      ruleId: 'police/channel-boundary',
+      ruleId: 'police/invite-spam',
       targetUserId: 'u-accused',
       severity: 'low',
       evidenceSummary: '外部招待リンク連続投稿の疑い',
-      arrested: true, arrestReason: '複数チャンネルへの連投が続いている',
+      arrested: true, arrestCriterionIndex: 1, arrestEvidence: '連投', arrestObservedText: '連投', arrestReason: '複数チャンネルへの連投が続いている',
     });
     const sanc = await policeApi.applySanction({
       guildId: GUILD_ID,
@@ -614,11 +614,11 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
     // Expiry check (use a fresh open case; already-acquitted cases must refuse new sanctions)
     const kaseExp = await policeApi.fileCase({
       guildId: GUILD_ID,
-      ruleId: 'police/channel-boundary',
+      ruleId: 'police/invite-spam',
       targetUserId: 'u-exp',
       severity: 'low',
       evidenceSummary: '期限テスト用案件',
-      arrested: true, arrestReason: '連投が続いている',
+      arrested: true, arrestCriterionIndex: 1, arrestEvidence: '連投', arrestObservedText: '連投', arrestReason: '連投が続いている',
     });
     const sancExp = await policeApi.applySanction({
       guildId: GUILD_ID,

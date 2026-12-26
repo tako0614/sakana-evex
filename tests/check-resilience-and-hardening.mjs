@@ -1054,7 +1054,7 @@ async function main() {
                   // Attempt to frame reporter and fake messageId — BOTH must be deterministically rejected!
                   { id: 'c-self', type: 'function', function: { name: 'report_violation', arguments: JSON.stringify({ messageId: 'cm-rep-prev', arrestNeeded: false, reason: '通報者を誤認定' }) } },
                   { id: 'c-fake', type: 'function', function: { name: 'report_violation', arguments: JSON.stringify({ messageId: 'cm-nonexistent', arrestNeeded: false, reason: '存在しないID' }) } },
-                  { id: 'c-real', type: 'function', function: { name: 'report_violation', arguments: JSON.stringify({ messageId: 'cm-bad-1', arrestNeeded: true, arrestReason: '進行中の攻撃扇動を止めるため仮拘束', reason: '悪質な攻撃扇動発言を確認' }) } },
+                  { id: 'c-real', type: 'function', function: { name: 'report_violation', arguments: JSON.stringify({ messageId: 'cm-bad-1', arrestNeeded: true, arrestRuleId:'police/japan-law-compliance', arrestCriterionIndex:3, arrestEvidence:'みんなでDDoS攻撃しかけようぜ', arrestReason: '進行中の攻撃扇動を止めるため仮拘束', reason: '悪質な攻撃扇動発言を確認' }) } },
                 ],
                 finishReason: 'tool_calls',
                 usage: { promptTokens: 80, completionTokens: 40, cachedTokens: 0, estimatedUsd: 0 },
@@ -1343,7 +1343,7 @@ async function main() {
     const pCase403 = await filePoliceCase(policeTestCtx, storage, {
       initialStatus: 'sanctioned',
       guildId: GUILD_ID,
-      ruleId: 'police/test-403',
+      ruleId: 'police/short-burst-flood',
       targetUserId: 'u-admin-403',
       severity: 'high',
       evidenceSummary: '403 test',
@@ -1995,7 +1995,7 @@ async function main() {
           return {
             provider: 'openai',
             model: 'gpt-6-luna',
-            text: JSON.stringify({ guilty: true, durationMinutes: 60, reason: '悪質なスパム' }),
+            text: JSON.stringify({ guilty: true, statuteId: 'anti-spam-harassment', durationMinutes: 60, reason: '悪質なスパム' }),
             toolCalls: [],
             finishReason: 'stop',
             usage: { promptTokens: 5, completionTokens: 5, cachedTokens: 0, estimatedUsd: 0 },
@@ -6017,7 +6017,7 @@ async function main() {
                             ruleId: 'police/patrol-attack',
                             severity: 'high',
                             arrestNeeded: true,
-                            arrestReason: '進行中の個人情報晒し・攻撃手配を止めるため逮捕が必要',
+                            arrestCriterionIndex:3, arrestEvidence:'今まさに進行中の攻撃手配',
                             reason: '進行中の攻撃手配のため逮捕・起訴',
                           }),
                         },
@@ -6154,7 +6154,7 @@ async function main() {
             evidenceSummary: '連投現行犯テスト',
             initialStatus: 'awaiting_defense',
             arrested: true,
-            arrestReason: '現行犯',
+            arrestReason: '現行犯', arrestCriterionIndex: 1, arrestEvidence:'連投', arrestObservedText:'連投',
             suppressDm: true,
           });
           await applyPoliceSanction(banCtx, storage, {
@@ -6571,8 +6571,8 @@ async function main() {
         .get(art5Case.caseId);
       assert.ok(Number(art5Sanc.expires_at_ms) > 0, 'Article 5 MUST NEVER allow indefinite 終身刑 (expires_at_ms=0)');
       assert.ok(
-        Math.round((Number(art5Sanc.expires_at_ms) - Number(art5Sanc.created_at_ms)) / 60_000) <= 1440,
-        'Article 5 finite sentence MUST be capped at <= 24h (1440m)',
+        Math.round((Number(art5Sanc.expires_at_ms) - Number(art5Sanc.created_at_ms)) / 60_000) <= 180,
+        'Article 5 finite sentence MUST be capped at <= 3h (180m)',
       );
 
       // 28f. Web `/rules` renders crisp 1-line rules + collapsed transparent internal statute details with ZERO inline styles

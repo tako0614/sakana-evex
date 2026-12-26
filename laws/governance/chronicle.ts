@@ -377,12 +377,12 @@ function buildGovernanceAndJudicialBrief(
         [
           `### ルール変更の記録（直近 ${props.length} 件）`,
           ...props.map((p) => {
-            const sc = safeJsonParse<{ approvalRatePct?: number; supportCount?: number; opposeCount?: number }>(
+            const sc = safeJsonParse<{ totalActiveCitizens?: number; approvalRatePct?: number; supportCount?: number; opposeCount?: number }>(
               String(p.social_score_json || '{}'),
               {},
             );
             const voteText =
-              typeof sc.approvalRatePct === 'number'
+              sc.totalActiveCitizens !== 0 && typeof sc.approvalRatePct === 'number'
                 ? `賛成率 ${sc.approvalRatePct}% (${sc.supportCount ?? 0}/${sc.opposeCount ?? 0})`
                 : '開票前';
             const dt = new Date(Number(p.created_at_ms ?? 0)).toISOString().slice(0, 10);

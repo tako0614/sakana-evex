@@ -97,7 +97,7 @@ export function renderParliamentView(input: {
   const internalRejected = input.proposals.filter((p) => isPreVoteRejected(p.status));
 
   const renderProposalRow = (p: ProposalSummary, bucket: 'active' | 'resolved' | 'rejected') => {
-    const score = safeJsonParse<{ approvalRatePct?: number; impactBrief?: string }>(p.social_score_json, {});
+    const score = safeJsonParse<{ totalActiveCitizens?: number; approvalRatePct?: number; impactBrief?: string }>(p.social_score_json, {});
     const brief = typeof score.impactBrief === 'string' ? score.impactBrief.trim() : '';
     const searchHaystack = `${brief} ${p.title} ${p.summary} ${p.proposal_id} ${p.tier} ${p.status}`.toLowerCase();
     const isCard = bucket === 'active';
@@ -110,7 +110,7 @@ export function renderParliamentView(input: {
       <div class="prop-summary prop-summary-clamp">${esc(brief || p.summary)}</div>
       <div class="prop-meta">
         <span>${esc(tierShortLabel(p.tier))}</span>
-        ${typeof score.approvalRatePct === 'number' ? `<span class="num">自動投票の賛成率 ${score.approvalRatePct}%</span>` : ''}
+        ${score.totalActiveCitizens === 0 ? '<span>自動投票の対象者なし</span>' : typeof score.approvalRatePct === 'number' ? `<span class="num">自動投票の賛成率 ${score.approvalRatePct}%</span>` : ''}
         <span>${formatJst(p.created_at_ms)}</span>
       </div>
     </a>`;
@@ -448,7 +448,7 @@ export function renderProposalDetailView(input: {
         <aside class="review-aside">
           <div class="surface surface-pad-sm">
             <h3>開票・審査</h3>
-            ${renderApprovalMeter(score.approvalRatePct)}
+            ${score.totalActiveCitizens === 0 ? '<p>自動投票の対象者なし</p>' : renderApprovalMeter(score.approvalRatePct)}
             <ul class="check-list">
               <li><span class="check-label">自動テスト</span><span class="check-val">${p.test_passed ? '<span class="pill pill-ok">通過</span>' : '<span class="pill pill-danger">失敗</span>'}</span></li>
               <li><span class="check-label">独立法案評価</span><span class="check-val">${courtVerdictPill(p)}</span></li>

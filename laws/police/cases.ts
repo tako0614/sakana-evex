@@ -1,4 +1,4 @@
-import { APPEAL_WINDOW_MS, TRIAL_DEFENSE_WINDOW_MS, detentionReason, detentionFields, readRuleFile, reviewPrompt, ruleFileParameters } from './procedure.js';
+import { APPEAL_WINDOW_MS, TRIAL_DEFENSE_WINDOW_MS, detentionReason, detentionCriterion, detentionFields, readRuleFile, reviewPrompt, ruleFileParameters } from './procedure.js';
 import { randomUUID } from 'node:crypto';
 import { ActionRowBuilder, ButtonBuilder, ButtonStyle, type Client } from 'discord.js';
 import { POLITY_CONFIG, resolveInternalChannelId, resolvePoliceDryRun } from '../../config.js';
@@ -20,13 +20,13 @@ import {
   resolveConfiguredSanctionRoleId,
   resolveSanctionRoleIdForGuild,
 } from './roles-sync.js';
-import { computeEscalatedSanction, POLICE_SANCTION_LADDER } from './rules.js';
+import { computeEscalatedSanction, POLICE_THRESHOLDS, POLICE_SANCTION_LADDER } from './rules.js';
 import { resolveStatuteForRuleId } from './statutes.js';
 
 const MAX_FINITE_SANCTION_MS = 365 * 24 * 60 * 60 * 1000;
 export { APPEAL_WINDOW_MS, TRIAL_DEFENSE_WINDOW_MS } from './procedure.js';
 const STALE_ADJUDICATING_RECOVERY_MS = 5 * 60 * 1000;
-const PRIOR_OFFENSE_LOOKBACK_MS = 30 * 24 * 60 * 60 * 1000;
+const PRIOR_OFFENSE_LOOKBACK_MS = POLICE_THRESHOLDS.repeatEscalationWindowMs;
 const MAX_DEFAULT_TRIALS_PER_TICK = 5;
 
 export function hasActivePoliceSanction(
@@ -385,6 +385,9 @@ async function reconcileDiscordSanctionOnClear(
 interface ReportAssessment {
   readonly arrestNeeded: boolean;
   readonly arrestReason: string;
+  readonly arrestRuleId?: string;
+  readonly arrestCriterionIndex?: number;
+  readonly arrestEvidence?: string;
   readonly severity: PoliceCase['severity'];
   readonly reason: string;
 }
@@ -394,12 +397,18 @@ export interface InitialReportVerdict extends ReportAssessment {
   readonly guilty: boolean | null;
 }
 
-function assessReport(args: Record<string, unknown>, refer: boolean): ReportAssessment {
-  const arrestReason = detentionReason(refer && args.arrestNeeded, args.arrestReason);
+function assessReport(args: Record<string, unknown>, refer: boolean, observedText = ''): ReportAssessment {
+  const arrestCriterionIndex = Number.isSafeInteger(args.arrestCriterionIndex) ? Number(args.arrestCriterionIndex) : undefined;
+  const arrestEvidence = typeof args.arrestEvidence === 'string' ? args.arrestEvidence.trim().slice(0, 300) : undefined;
+  // Member reports have no statutory rule ID unless a specific law is selected;
+  // unknown/missing law therefore cannot authorize pre-trial detention.
+  const arrestRuleId = typeof args.arrestRuleId === 'string' ? args.arrestRuleId : undefined;
+  const arrestReason = detentionReason(refer && args.arrestNeeded, arrestRuleId, arrestCriterionIndex, arrestEvidence, observedText);
   return {
     severity: args.severity === 'low' || args.severity === 'high' ? args.severity : 'medium',
     arrestNeeded: Boolean(arrestReason),
     arrestReason,
+    ...(arrestReason ? { arrestRuleId, arrestCriterionIndex, arrestEvidence } : {}),
     reason: typeof args.reason === 'string' ? args.reason.trim().slice(0, 400) : '',
   };
 }
@@ -485,6 +494,7 @@ const TRIAL_ADJUDICATION_TOOLS: readonly AiToolDefinition[] = [
         type: 'object',
         properties: {
           guilty: { type: 'boolean', description: '有罪なら true、無罪・処分取消なら false' },
+          statuteId: { type: 'string', description: '通報案件を有罪とする場合に適用する現行条文のID。' },
           durationMinutes: { type: 'integer', description: '有罪時：有期制限ロール（刑務所）の適用分数（indefiniteBanRole=false 時）' },
           indefiniteBanRole: { type: 'boolean', description: '無期限隔離を科す場合のみ true' },
           reason: { type: 'string', description: '#裁判所 に公開される平易な日本語1〜2文（200文字以内）。「精査した結果」「〜相当と判断した」等の法曹調前置き禁止。該当ルール名（法令適用時は法令名・条番号）と事実のみ書く。' },
@@ -519,6 +529,7 @@ export async function adjudicateInitialReport(
     readonly evidenceSummary: string;
     readonly channelId?: string | null;
     readonly messageId?: string | null;
+    readonly observedText?: string;
   },
 ): Promise<InitialReportVerdict> {
   if (!ctx.host.canonicalAi) {
@@ -551,7 +562,7 @@ export async function adjudicateInitialReport(
 
     const toInitialVerdict = (parsed: Record<string, unknown>): InitialReportVerdict | undefined => {
       if (typeof parsed.guilty !== 'boolean') return undefined;
-      const assessment = assessReport(parsed, parsed.guilty);
+      const assessment = assessReport(parsed, parsed.guilty, input.observedText ?? '');
       if (!assessment.reason) return undefined;
       return { ...assessment, guilty: parsed.guilty };
     };
@@ -883,7 +894,7 @@ export async function investigateChannelReport(
             if (seenTargets.has(candidate.authorId)) {
               return { output: { ok: false, error: '同一ユーザーはすでに認定済みです。' } };
             }
-            const assessment = assessReport(args, true);
+            const assessment = assessReport(args, true, candidate.content);
             if (!assessment.reason) return { output: { ok: false, error: '根拠を記載してください。' } };
             seenTargets.add(candidate.authorId);
             findings.push({ messageId: candidate.messageId, targetUserId: candidate.authorId, ...assessment });
@@ -929,6 +940,9 @@ export function recordOngoingPoliceEvidence(
     evidenceSummary: string;
     arrestRecommended: boolean;
     arrestReason?: string | null;
+    arrestCriterionIndex?: number;
+    arrestEvidence?: string;
+    arrestObservedText?: string;
   },
 ): PoliceCase | null {
   if (!input.messageId) return null;
@@ -951,11 +965,15 @@ export function recordOngoingPoliceEvidence(
   const detail = input.evidenceSummary.trim().slice(0, 500);
   const addition = `\n追加根拠（${input.channelId}/${input.messageId}）: ${detail}`;
   const evidenceSummary = String(row.evidence_summary ?? '').slice(0, Math.max(0, 1000 - addition.length)) + addition;
-  const reason = detentionReason(input.arrestRecommended, input.arrestReason, input.ruleId);
+  const reason = detentionReason(input.arrestRecommended, input.ruleId,
+    input.arrestCriterionIndex, input.arrestEvidence, input.arrestObservedText);
   const nextVerdict = {
     ...verdict,
     ongoingMessageIds: [...seen, input.messageId].slice(-20),
-    ...(reason ? { arrested: true, arrestReason: reason } : {}),
+    ...(reason ? {
+      arrested: true, arrestReason: reason, arrestRuleId: input.ruleId,
+      arrestCriterionIndex: input.arrestCriterionIndex, arrestEvidence: input.arrestEvidence,
+    } : {}),
   };
   storage.polityDb.prepare(
     `UPDATE law_cases SET evidence_summary = ?, verdict_json = ?, updated_at_ms = ?
@@ -985,6 +1003,10 @@ export async function filePoliceCase(
     readonly initialVerdictReason?: string;
     readonly arrested?: boolean;
     readonly arrestReason?: string | null;
+    readonly arrestCriterionIndex?: number;
+    readonly arrestEvidence?: string;
+    readonly arrestObservedText?: string;
+    readonly arrestRuleId?: string;
     readonly defenseDeadlineMs?: number;
     readonly plannedDurationMs?: number;
     readonly plannedIndefinite?: boolean;
@@ -996,7 +1018,11 @@ export async function filePoliceCase(
   const now = ctx.now();
   const caseId = `case-${now}-${randomUUID().slice(0, 6)}`;
   const initialStatus: PoliceCase['status'] = input.initialStatus ?? 'awaiting_defense';
-  const arrestReason = detentionReason(initialStatus === 'awaiting_defense' && input.arrested, input.arrestReason, input.ruleId) || null;
+  const arrestReason = detentionReason(
+    initialStatus === 'awaiting_defense' && input.arrested,
+    input.ruleId === 'police/member-report' ? input.arrestRuleId : input.ruleId,
+    input.arrestCriterionIndex, input.arrestEvidence, input.arrestObservedText,
+  ) || null;
   const arrested = Boolean(arrestReason);
   const defenseDeadlineMs =
     typeof input.defenseDeadlineMs === 'number' && input.defenseDeadlineMs > now
@@ -1025,7 +1051,11 @@ export async function filePoliceCase(
           status: initialStatus,
           appealed: false,
           arrested,
-          ...(arrestReason ? { arrestReason } : {}),
+          ...(arrestReason ? {
+            arrestReason, arrestRuleId: input.arrestRuleId ?? input.ruleId,
+            arrestCriterionIndex: input.arrestCriterionIndex,
+            arrestEvidence: input.arrestEvidence,
+          } : {}),
           ...(initialStatus === 'awaiting_defense' ? { defenseDeadlineMs } : {}),
           ...(initialReason ? { reason: initialReason } : {}),
         })
@@ -1185,10 +1215,10 @@ async function applyRole(
   const configuredRoleId = input.roleId?.trim() || resolveConfiguredSanctionRoleId(tier) || null;
 
   const existingCase = storage.polityDb
-    .prepare(`SELECT status, created_at_ms, verdict_json FROM law_cases
+    .prepare(`SELECT status, rule_id, created_at_ms, verdict_json FROM law_cases
               WHERE case_id = ? AND guild_id = ? AND target_user_id = ?`)
     .get(input.caseId, input.guildId, input.targetUserId) as
-      { status: string; created_at_ms: number; verdict_json: string | null } | undefined;
+      { status: string; rule_id: string; created_at_ms: number; verdict_json: string | null } | undefined;
   const refuse = (status: 'failed' | 'revoked'): PoliceSanction => ({
     sanctionId, guildId: input.guildId, caseId: input.caseId, targetUserId: input.targetUserId,
     kind: 'role', sanctionTier: tier, roleId: configuredRoleId, reason: input.reason.slice(0, 300),
@@ -1253,7 +1283,10 @@ async function applyRole(
     if (existingCase.status !== 'awaiting_defense' || isIndefinite || input.roleId) return refuse('failed');
     try {
       const decision = JSON.parse(existingCase.verdict_json ?? '{}');
-      if (!detentionReason(decision.arrested, decision.arrestReason)) return refuse('failed');
+      const rule = existingCase.rule_id === 'police/member-report' ? decision.arrestRuleId : existingCase.rule_id;
+      if (typeof rule !== 'string' || decision.arrestRuleId !== rule || typeof decision.arrestEvidence !== 'string' ||
+          decision.arrested !== true || !decision.arrestEvidence.trim() || !decision.arrestReason ||
+          decision.arrestReason !== detentionCriterion(rule, decision.arrestCriterionIndex)) return refuse('failed');
       expiresAtMs = Math.min(expiresAtMs, existingCase.created_at_ms + TRIAL_DEFENSE_WINDOW_MS,
         Number(decision.defenseDeadlineMs ?? Infinity));
       if (!Number.isFinite(expiresAtMs) || expiresAtMs <= now) return refuse('failed');
@@ -1273,8 +1306,16 @@ async function applyRole(
         reason: existingArrest.reason, expiresAtMs: existingArrest.expires_at_ms, status: 'active',
       };
     }
-  } else if (existingCase && existingCase.status !== 'sanctioned') {
-    return refuse('failed');
+  } else if (existingCase) {
+    if (existingCase.status !== 'sanctioned') return refuse('failed');
+    let law = resolveStatuteForRuleId(existingCase.rule_id);
+    if (!law && existingCase.rule_id === 'police/member-report') {
+      try { law = resolveStatuteForRuleId(JSON.parse(existingCase.verdict_json ?? '{}').statuteId); }
+      catch { return refuse('failed'); }
+    }
+    if (!law || (isIndefinite && !law.sanctionGuideline.indefiniteEligible)) return refuse('failed');
+    const maxMinutes = law.sanctionGuideline.maxFiniteMinutes;
+    if (!isIndefinite && maxMinutes !== null && clampedDuration > maxMinutes * 60_000) return refuse('failed');
   }
 
   const client = getReadyDiscordClient(ctx);
@@ -1720,6 +1761,13 @@ async function runCaseTrialAdjudication(
     .get(caseId, userId) as Record<string, unknown> | undefined;
   if (!row) return null;
 
+  let caseStatute = resolveStatuteForRuleId(String(row.rule_id));
+  if (!caseStatute && row.rule_id === 'police/member-report') {
+    try {
+      const previous = JSON.parse(String(row.verdict_json ?? '{}'));
+      caseStatute = resolveStatuteForRuleId(String(previous?.statuteId ?? previous?.arrestRuleId ?? ''));
+    } catch { /* Older reports can lack a recorded statute. */ }
+  }
   let status: PoliceCase['status'] = 'acquitted';
   let reason = wasPreTrial
     ? '違反は認められず、無罪としました。'
@@ -1796,14 +1844,14 @@ async function runCaseTrialAdjudication(
         });
       }
 
-      const floorPlan = computeEscalatedSanction(String(row.severity) as 'low' | 'medium' | 'high', priorSanctionedCount);
+      const floorPlan = computeEscalatedSanction(String(row.severity) as 'low' | 'medium' | 'high', priorSanctionedCount, caseStatute?.id);
       const rawFloorMinutes = Math.max(
         POLICE_SANCTION_LADDER.minGuiltyDurationMinutes,
         Math.round((floorPlan.durationMs || POLICE_SANCTION_LADDER.thirdOffenseMs) / 60_000),
       );
       const floorMinutes = origDurationMinutes !== null ? Math.min(rawFloorMinutes, origDurationMinutes) : rawFloorMinutes;
 
-      const caseStatute = resolveStatuteForRuleId(String(row.rule_id));
+
       const citations = new Set<string>();
       const guildIdStr = String(row.guild_id);
       const caseChannelId = row.channel_id ? String(row.channel_id) : null;
@@ -1818,7 +1866,7 @@ async function runCaseTrialAdjudication(
         maxTurns: 12,
         maxOutputTokens: 2400,
         maxToolOutputChars: 6000,
-        systemPrompt: reviewPrompt(wasPreTrial ? 'trial' : 'appeal'),
+        systemPrompt: reviewPrompt(wasPreTrial ? 'trial' : 'appeal', caseStatute ?? undefined),
         userPrompt: [
           `手続種別: ${wasPreTrial ? (options.isDefaultTrial ? '一審（欠席裁判）' : '一審裁判') : '控訴・再審'}`,
           `ルール: ${formatRuleNameJa(String(row.rule_id))}`,
@@ -1904,10 +1952,13 @@ async function runCaseTrialAdjudication(
       const parsed = outcome.result;
       if (!parsed) throw new Error('Invalid verdict from adjudication agent');
       const grounds = typeof parsed.reason === 'string' ? parsed.reason.trim().slice(0, 400) : '';
+      if (!caseStatute && row.rule_id === 'police/member-report' && typeof parsed.statuteId === 'string') {
+        caseStatute = resolveStatuteForRuleId(parsed.statuteId);
+      }
       const missingArticle = caseStatute?.sanctionGuideline.japanLawVerifyRequired && !citations.size;
-      status = parsed.guilty === true && grounds && !missingArticle ? 'sanctioned' : 'acquitted';
+      status = parsed.guilty === true && grounds && caseStatute && !missingArticle ? 'sanctioned' : 'acquitted';
       if (parsed.guilty === true && status === 'acquitted') {
-        reason = missingArticle ? '根拠となる法令の条文を確認できなかったため、無罪としました。'
+        reason = !caseStatute ? '適用できる条文を確認できなかったため、無罪としました。' : missingArticle ? '根拠となる法令の条文を確認できなかったため、無罪としました。'
           : '違反と判断する理由が示されなかったため、無罪としました。';
       } else if (grounds) {
         reason = grounds;
@@ -1938,10 +1989,6 @@ async function runCaseTrialAdjudication(
             if (recommendedDurationMinutes < minFloor) {
               recommendedDurationMinutes = Math.min(POLICE_SANCTION_LADDER.maxFiniteDurationMinutes, minFloor);
             }
-            const statuteMaxMins = caseStatute?.sanctionGuideline.maxFiniteMinutes ?? null;
-            if (statuteMaxMins !== null && recommendedDurationMinutes > statuteMaxMins) {
-              recommendedDurationMinutes = statuteMaxMins;
-            }
           }
         }
       }
@@ -1957,6 +2004,10 @@ async function runCaseTrialAdjudication(
   }
 
   const now = ctx.now();
+  if (caseStatute) {
+    const limit = caseStatute.sanctionGuideline.maxFiniteMinutes;
+    if (limit !== null) recommendedDurationMinutes = Math.min(recommendedDurationMinutes, limit);
+  }
   let timeServedRelease = false;
   let effectiveFiniteDurationMs = 0;
 
@@ -1991,6 +2042,7 @@ async function runCaseTrialAdjudication(
         status,
         appealed: !wasPreTrial,
         trialCompleted: true,
+        statuteId: caseStatute?.id,
         defaultTrial: options.isDefaultTrial,
         arrested: Boolean(arrestDetentionRow),
         timeServedRelease,

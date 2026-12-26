@@ -11,7 +11,7 @@ import { executeJapanLawTool, isJapanLawToolName, JAPAN_LAW_TOOLS, verifiedArtic
 import type { ArchiveLawApi } from '../society/archive/api.js';
 import type { PoliceLawApi } from './api.js';
 import type { RealtimeRiskSignal } from './signals.js';
-import { getStatuteById } from './statutes.js';
+import { resolveStatuteForRuleId } from './statutes.js';
 
 /**
  * Real-Time Contextual AI Triage (`laws/police/triage.ts`).
@@ -179,8 +179,8 @@ export async function triageRealtimeSignal(
   if (!ctx.host.canonicalAi) {
     return { ran: false, decision: 'skipped', reason: 'no_ai' };
   }
-  const statute = getStatuteById(input.signal.statuteId);
-  if (!statute) {
+  const statute = resolveStatuteForRuleId('signal/' + input.signal.signalKind);
+  if (!statute || statute.id !== input.signal.statuteId) {
     return { ran: false, decision: 'skipped', reason: 'unknown_statute' };
   }
 
@@ -254,7 +254,8 @@ export async function triageRealtimeSignal(
       readonly decision: 'dismiss' | 'soft_nudge' | 'indict';
       readonly severity: 'low' | 'medium' | 'high';
       readonly arrestNeeded: boolean;
-      readonly arrestReason: string;
+      readonly arrestCriterionIndex?: number;
+      readonly arrestEvidence?: string;
       readonly nudgeMessage: string;
       readonly reason: string;
     }
@@ -319,7 +320,8 @@ export async function triageRealtimeSignal(
                 decision: rawDec,
                 severity,
                 arrestNeeded: args.arrestNeeded === true,
-                arrestReason: typeof args.arrestReason === 'string' ? args.arrestReason.trim().slice(0, 160) : '',
+                arrestCriterionIndex: Number.isSafeInteger(args.arrestCriterionIndex) ? Number(args.arrestCriterionIndex) : undefined,
+                arrestEvidence: typeof args.arrestEvidence === 'string' ? args.arrestEvidence.trim().slice(0, 300) : undefined,
                 nudgeMessage: typeof args.nudgeMessage === 'string' ? args.nudgeMessage.trim().slice(0, 260) : '',
                 reason,
               },
@@ -357,7 +359,7 @@ export async function triageRealtimeSignal(
 
     // Code-level statute guardrail: `guidance_first` statutes MUST NOT arrest, and downgrade first-time indict -> soft_nudge.
     let finalDecision = decisionObj.decision;
-    const arrestReason = detentionReason(decisionObj.arrestNeeded, decisionObj.arrestReason, statute.id);
+    const arrestReason = detentionReason(decisionObj.arrestNeeded, statute.id, decisionObj.arrestCriterionIndex, decisionObj.arrestEvidence, input.content);
     const finalArrest = Boolean(arrestReason);
     if (
       statute.enforcementPosture === 'guidance_first' &&
@@ -451,6 +453,9 @@ export async function triageRealtimeSignal(
       initialVerdictReason: decisionObj.reason,
       arrested: finalArrest,
       arrestReason,
+      arrestCriterionIndex: decisionObj.arrestCriterionIndex,
+      arrestEvidence: decisionObj.arrestEvidence,
+      arrestObservedText: input.content,
       defenseDeadlineMs: now + TRIAL_DEFENSE_WINDOW_MS,
     });
 

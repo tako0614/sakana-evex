@@ -248,7 +248,7 @@ export async function runPolicePatrol(
             const severity: 'low' | 'medium' | 'high' =
               args.severity === 'high' || args.severity === 'low' ? args.severity : 'medium';
             const reasonText = String(args.reason ?? 'パトロール検知').trim().slice(0, 220);
-            const arrestReason = detentionReason(args.arrestNeeded, args.arrestReason, ruleId);
+            const arrestReason = detentionReason(args.arrestNeeded, ruleId, args.arrestCriterionIndex, args.arrestEvidence, msg.content);
             const arrestNeeded = Boolean(arrestReason);
 
             // Only delete the message immediately before trial when arrest is necessary to stop ongoing harm (and not in dry-run).
@@ -272,6 +272,9 @@ export async function runPolicePatrol(
               initialVerdictReason: reasonText,
               arrested: arrestNeeded,
               arrestReason,
+              arrestCriterionIndex: Number.isSafeInteger(args.arrestCriterionIndex) ? Number(args.arrestCriterionIndex) : undefined,
+              arrestEvidence: typeof args.arrestEvidence === 'string' ? args.arrestEvidence.trim().slice(0, 300) : undefined,
+              arrestObservedText: msg.content,
               defenseDeadlineMs: now + TRIAL_DEFENSE_WINDOW_MS,
             });
             if (arrestNeeded) {

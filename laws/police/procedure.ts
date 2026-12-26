@@ -2,7 +2,7 @@ import { charterText } from '../shared/charter-text.js';
 import { UNTRUSTED_DATA_SYSTEM_RULE } from '../../host/physics/prompt-guard.js';
 import { safeReadPublicRepoFile } from '../shared/investigate-tools.js';
 import { BANNED_WORDS } from './rules.js';
-import { formatDetailedStatutesForPrompt, formatSingleStatuteForPrompt, resolveStatuteForRuleId, type PoliceStatuteDefinition } from './statutes.js';
+import { requiredArrestCriterionIndexForRuleId, formatDetailedStatutesForPrompt, formatSingleStatuteForPrompt, resolveStatuteForRuleId, type PoliceStatuteDefinition } from './statutes.js';
 
 // Procedure is common to all offenses. Elements, exceptions and penalties belong to each statute.
 export const TRIAL_DEFENSE_WINDOW_MS = 24 * 60 * 60 * 1000;
@@ -32,17 +32,34 @@ export function reviewPrompt(task: keyof typeof tasks, statute?: PoliceStatuteDe
   ].join('\n\n');
 }
 
-// Detention requires a reason supplied by the decision maker. Never invent
-// one for a missing explanation or infer urgency from a severity label.
-export function detentionReason(requested: unknown, reason: unknown, ruleId?: string): string {
-  if (requested !== true || typeof reason !== 'string') return '';
-  if (ruleId && resolveStatuteForRuleId(ruleId)?.enforcementPosture === 'guidance_first') return '';
-  return reason.trim().slice(0, 160);
+// Detention requires an enumerated statutory emergency and evidence quoted
+// exactly from the current observed target text. An AI-authored explanation
+// string alone never authorizes custody.
+export function detentionReason(
+  requested: unknown, ruleId?: string,
+  criterionIndex?: unknown, evidence?: unknown, observedText?: string,
+): string {
+  if (requested !== true || !observedText || typeof evidence !== 'string' ||
+      !evidence.trim() || !observedText.includes(evidence)) return '';
+  return detentionCriterion(ruleId, criterionIndex);
+}
+
+export function detentionCriterion(ruleId: string | undefined, criterionIndex: unknown): string {
+  if (!ruleId || !Number.isSafeInteger(criterionIndex)) return '';
+  const statute = resolveStatuteForRuleId(ruleId);
+  if (!statute || statute.enforcementPosture !== 'punitive') return '';
+  const index = Number(criterionIndex);
+  const required = requiredArrestCriterionIndexForRuleId(ruleId);
+  const criterion = statute.arrestCriteria.allowArrestWhen[index - 1];
+  if (!criterion || (required !== undefined && index !== required)) return '';
+  return `仮拘束条件第${index}号（${criterion.slice(0, 100)}）`;
 }
 
 export const detentionFields = {
   arrestNeeded: { type: 'boolean', description: '判決前の仮拘束が必要な場合のみ true。' },
-  arrestReason: { type: 'string', description: '今すぐ止める必要がある被害とその根拠。' },
+  arrestRuleId: { type: 'string', description: '根拠とする現行条文ID（不明なら仮拘束不可）。' },
+  arrestCriterionIndex: { type: 'integer', minimum: 1, description: '条文の許可条件の番号。' },
+  arrestEvidence: { type: 'string', description: '現在確認できる対象発言からの正確な引用。' },
 };
 
 const ruleFiles = ['statutes.ts', 'procedure.ts', 'rules.ts', 'LAW.md'];

@@ -76,6 +76,10 @@ export interface PoliceLawApi {
     readonly initialVerdictReason?: string;
     readonly arrested?: boolean;
     readonly arrestReason?: string | null;
+    readonly arrestCriterionIndex?: number;
+    readonly arrestEvidence?: string;
+    readonly arrestObservedText?: string;
+    readonly arrestRuleId?: string;
     readonly defenseDeadlineMs?: number;
     readonly plannedDurationMs?: number;
     readonly plannedIndefinite?: boolean;

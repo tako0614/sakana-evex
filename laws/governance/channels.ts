@@ -111,6 +111,7 @@ function computeLiveObserverTally(
 
 function formatBallotSummaryLine(socialScoreJson: unknown): string {
   const s = safeJsonParse<Record<string, unknown>>(String(socialScoreJson || '{}'), {});
+  if (s.totalActiveCitizens === 0) return '自動投票: 対象者なし';
   if (typeof s.approvalRatePct === 'number') {
     const sup = Number(s.supportCount ?? 0);
     const opp = Number(s.opposeCount ?? 0);
@@ -270,15 +271,7 @@ function buildVoteCardEmbed(input: {
       ? `反映済み${relDeadline ? `・${relDeadline} に確定` : ''}（反対多数で戻す）`
       : `${statusBadgeLabel(input.status, input.tier)}${input.cleanNote ? `\n${input.cleanNote.slice(0, 140)}` : ''}`;
 
-  const parsedScore = safeJsonParse<{
-    approvalRatePct?: number;
-    supportCount?: number;
-    opposeCount?: number;
-  }>(String(input.socialScoreJson || '{}'), {});
-  const ballotStatus =
-    typeof parsedScore.approvalRatePct === 'number'
-      ? `市民投票: **賛成 ${Math.round(parsedScore.approvalRatePct)}%**（賛成 ${parsedScore.supportCount ?? 0} / 反対 ${parsedScore.opposeCount ?? 0}）`
-      : '市民投票: 集計なし';
+  const ballotStatus = formatBallotSummaryLine(input.socialScoreJson) || '市民投票: 集計なし';
 
   const cleanEval = input.courtNotes.replace(/\s+/g, ' ').trim();
   const isCaution = cleanEval.includes('要注意');

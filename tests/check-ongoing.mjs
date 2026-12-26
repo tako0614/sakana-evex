@@ -32,7 +32,8 @@ try {
   const evidence = recordOngoingPoliceEvidence(ctx, storage, {
     guildId: 'guild', ruleId: continued.ruleId, targetUserId: 'user', channelId: 'general', messageId: 'm2',
     evidenceSummary: continued.evidenceSummary, arrestRecommended: continued.arrestRecommended,
-    arrestReason: '同じ種類の投稿が別メッセージで続いている',
+    arrestReason: '同じ種類の投稿が別メッセージで続いている', arrestCriterionIndex: 2,
+    arrestEvidence: 'gift https://dlscord.com/nitro-free', arrestObservedText: 'gift https://dlscord.com/nitro-free',
   });
   assert.equal(evidence?.caseId, singleCase.caseId);
   assert.match(evidence.evidenceSummary, /m2/);

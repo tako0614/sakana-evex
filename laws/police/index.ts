@@ -58,6 +58,8 @@ import {
   observerBanCommand,
 } from './observer-ban.js';
 import { runPolicePatrol } from './patrol.js';
+import { detentionReason } from './procedure.js';
+import { requiredArrestCriterionIndexForRuleId } from './statutes.js';
 import { formatSanctionMeasureJa, syncSanctionRoleOverwrites, syncSingleChannelSanctionOverwrites } from './roles-sync.js';
 import { PoliceRuleEngine } from './rules.js';
 import { scanRealtimeRiskSignals } from './signals.js';
@@ -330,6 +332,7 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
         guildId,
         targetUserId,
         evidenceSummary,
+        observedText: reportedRawMsg?.content ?? '',
         channelId,
         messageId: targetMsgId ?? undefined,
       });
@@ -358,6 +361,10 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
         initialVerdictReason: verdictReason,
         arrested: arrestNeeded,
         arrestReason: arrestNeeded ? initial.arrestReason || null : null,
+        arrestRuleId: arrestNeeded ? initial.arrestRuleId : undefined,
+        arrestCriterionIndex: arrestNeeded ? initial.arrestCriterionIndex : undefined,
+        arrestEvidence: arrestNeeded ? initial.arrestEvidence : undefined,
+        arrestObservedText: reportedRawMsg?.content ?? '',
         defenseDeadlineMs: nowMs + TRIAL_DEFENSE_WINDOW_MS,
       });
       let detained = false;
@@ -817,16 +824,17 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
           const removal = shouldDelete && !resolvePoliceDryRun() && offendingRawMsg?.delete
             ? offendingRawMsg.delete().catch(() => null) : null;
           const isOngoingSpamDisruption = match.arrestRecommended === true;
-          const arrestReason = isOngoingSpamDisruption
-            ? `進行中の${formatRuleNameJa(match.ruleId)}を止めるため判決まで仮拘束`
-            : null;
+          const arrestEvidence = isOngoingSpamDisruption ? content.trim().slice(0, 120) : '';
+          const arrestCriterionIndex = isOngoingSpamDisruption ? requiredArrestCriterionIndexForRuleId(match.ruleId) : undefined;
+          const arrestReason = detentionReason(isOngoingSpamDisruption, match.ruleId, arrestCriterionIndex, arrestEvidence, content) || null;
+          const arrestNeeded = Boolean(arrestReason);
           const nowMs = ctx.now();
 
           const hazard = match.ruleId === 'police/phishing-scam-link' || match.ruleId === 'police/chat-obliteration-flood';
-          const existing = hazard && isOngoingSpamDisruption ? recordOngoingPoliceEvidence(ctx, storage, {
+          const existing = hazard && arrestNeeded ? recordOngoingPoliceEvidence(ctx, storage, {
             guildId: snap.guildId, ruleId: match.ruleId, targetUserId: snap.authorId,
             channelId: snap.channelId, messageId: snap.id ?? '', evidenceSummary: match.evidenceSummary,
-            arrestRecommended: true, arrestReason,
+            arrestRecommended: true, arrestReason, arrestCriterionIndex, arrestEvidence, arrestObservedText: content,
           }) : null;
           if (match.suppressCase && !existing) {
             await removal;
@@ -841,12 +849,15 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
             severity: match.severity,
             evidenceSummary: match.evidenceSummary,
             initialStatus: 'awaiting_defense',
-            arrested: isOngoingSpamDisruption,
+            arrested: arrestNeeded,
             arrestReason,
+            arrestCriterionIndex,
+            arrestEvidence,
+            arrestObservedText: content,
             defenseDeadlineMs: nowMs + TRIAL_DEFENSE_WINDOW_MS,
           });
 
-          if (isOngoingSpamDisruption) {
+          if (arrestNeeded) {
             const applied = await api.applySanction({
               guildId: snap.guildId,
               caseId: filed.caseId,
@@ -1110,6 +1121,10 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
               initialVerdictReason: finding.reason,
               arrested: finding.arrestNeeded,
               arrestReason: finding.arrestReason || null,
+              arrestRuleId: finding.arrestRuleId,
+              arrestCriterionIndex: finding.arrestCriterionIndex,
+              arrestEvidence: finding.arrestEvidence,
+              arrestObservedText: cand?.content ?? '',
               defenseDeadlineMs: nowMs + TRIAL_DEFENSE_WINDOW_MS,
             });
             if (finding.arrestNeeded) {

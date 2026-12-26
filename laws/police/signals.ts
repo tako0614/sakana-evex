@@ -1,3 +1,4 @@
+import { resolveStatuteForRuleId } from './statutes.js';
 import { detectPromptInjection, stripInvisibleAndBidi } from '../../host/physics/prompt-guard.js';
 import { extractNormalizedUrls, PROMO_CHANNEL_IDS, stripCodeSpans } from './rules.js';
 
@@ -80,6 +81,13 @@ export function scanRealtimeRiskSignals(input: {
   readonly channelId: string;
   readonly content: string;
 }): RealtimeRiskSignal | null {
+  const signal = detectSignal(input);
+  if (!signal) return null;
+  const statute = resolveStatuteForRuleId('signal/' + signal.signalKind);
+  return statute ? { ...signal, statuteId: statute.id } : null;
+}
+
+function detectSignal(input: { channelId: string; content: string }): Omit<RealtimeRiskSignal, 'statuteId'> | null {
   const raw = String(input.content ?? '');
   if (raw.trim().length < 6) return null;
 
@@ -92,7 +100,6 @@ export function scanRealtimeRiskSignals(input: {
     const isDiscordTok = DISCORD_TOKEN_RE.test(cleaned);
     return {
       signalKind: 'credential-leak',
-      statuteId: 'japan-law-compliance',
       confidence: 'high',
       matchedCues: [isDiscordTok ? 'discord_token_pattern' : 'api_key_pattern'],
       summary: 'Discord トークンまたは API キーとみられる秘密文字列の投稿を検知しました（誤貼付か不正晒しか文脈確認が必要）。',
@@ -106,7 +113,6 @@ export function scanRealtimeRiskSignals(input: {
     const cues = [...inj.matchedPatterns, ...(hasBidiOverride ? ['unicode_bidi_override'] : [])];
     return {
       signalKind: 'ai-injection',
-      statuteId: 'ai-safety',
       confidence: inj.riskScore >= 5 || hasBidiOverride ? 'high' : 'medium',
       matchedCues: cues,
       summary: `AI 乗っ取り・プロンプトインジェクション候補を検知（${cues.join(', ')}）。`,
@@ -126,7 +132,6 @@ export function scanRealtimeRiskSignals(input: {
     ];
     return {
       signalKind: 'pii-doxxing',
-      statuteId: 'japan-law-compliance',
       confidence: 'high',
       matchedCues: cues,
       summary: '個人情報（電話番号・住所等）の晒し・特定とみられる表現を検知しました。',
@@ -137,7 +142,6 @@ export function scanRealtimeRiskSignals(input: {
   if (CONCRETE_THREAT_RE.test(outsideCode.replace(FICTIONAL_THREAT_QUOTE_RE, ' '))) {
     return {
       signalKind: 'attack-or-illegal',
-      statuteId: 'japan-law-compliance',
       confidence: 'high',
       matchedCues: ['concrete_threat'],
       summary: '具体的な加害・爆破・殺害予告とみられる表現を検知しました。',
@@ -146,7 +150,6 @@ export function scanRealtimeRiskSignals(input: {
   if (ATTACK_TOPIC_RE.test(outsideCode) && ATTACK_ACTION_RE.test(outsideCode)) {
     return {
       signalKind: 'attack-or-illegal',
-      statuteId: 'japan-law-compliance',
       confidence: 'medium',
       matchedCues: ['attack_topic', 'actionable_facilitation'],
       summary: '攻撃行為や違法行為の手配・実行支援とみられる表現を検知しました。',
@@ -157,7 +160,6 @@ export function scanRealtimeRiskSignals(input: {
   if (OD_SUBSTANCE_RE.test(outsideCode) && OD_ENCOURAGE_OR_SOURCE_RE.test(outsideCode)) {
     return {
       signalKind: 'od-or-drugs',
-      statuteId: 'no-od-drugs',
       confidence: 'medium',
       matchedCues: ['od_or_drug_term', 'encouragement_or_sourcing'],
       summary: 'OD・違法薬物の推奨または入手手配とみられる表現を検知しました（相談・SOSとの文脈区別が必要）。',
@@ -172,7 +174,6 @@ export function scanRealtimeRiskSignals(input: {
   ) {
     return {
       signalKind: 'suspicious-scam-lure',
-      statuteId: 'japan-law-compliance',
       confidence: 'medium',
       matchedCues: ['external_url', 'scam_urgency_lure'],
       summary: '詐欺・悪質勧誘とみられる外部URLと煽り文言の組み合わせを検知しました。',
@@ -187,7 +188,6 @@ export function scanRealtimeRiskSignals(input: {
   ) {
     return {
       signalKind: 'off-channel-promo',
-      statuteId: 'sharing-and-promotion',
       confidence: 'medium',
       matchedCues: ['discord_invite_outside_promo', 'commercial_promo_phrase'],
       summary: '専用チャンネル外での商業宣伝・サーバー勧誘とみられる投稿を検知しました（案内優先）。',

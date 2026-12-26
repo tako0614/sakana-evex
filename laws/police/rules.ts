@@ -1,6 +1,6 @@
 import { stripInvisibleAndBidi } from '../../host/physics/prompt-guard.js';
 import type { PoliceMessageInput, PoliceRuleMatch } from './api.js';
-import { PROMO_CHANNEL_ID } from './statutes.js';
+import { PROMO_CHANNEL_ID, resolveStatuteForRuleId } from './statutes.js';
 
 /**
  * Deterministic Real-Time Police Engine (`laws/police/rules.ts`).
@@ -41,8 +41,8 @@ export const POLICE_THRESHOLDS = {
   inviteSpamWindowMs: 120_000,
   /** Per-user cooldown between automatic police cases (ms). */
   perUserCooldownMs: 30_000,
-  /** Lookback window (ms) for repeat-offender sanction escalation (7 days). */
-  repeatEscalationWindowMs: 7 * 24 * 60 * 60 * 1000,
+  /** Lookback window (ms) for repeat-offender sanction escalation (30 days). */
+  repeatEscalationWindowMs: 30 * 24 * 60 * 60 * 1000,
 } as const;
 
 /**
@@ -79,43 +79,55 @@ export interface EscalatedSanctionPlan {
 export function computeEscalatedSanction(
   severity: 'low' | 'medium' | 'high',
   priorRecentOffenseCount: number,
+  statuteIdOrRuleId?: string,
 ): EscalatedSanctionPlan {
   const prior = Math.max(0, Math.floor(priorRecentOffenseCount));
   const strike = prior + 1;
+  let plan: EscalatedSanctionPlan;
   if (prior >= POLICE_SANCTION_LADDER.observerEscalationOffenseCount) {
-    return {
+    plan = {
       tier: 'ban',
       durationMs: 0,
       indefinite: true,
       escalateToObservers: true,
       strike,
     };
-  }
-  if (prior === 2) {
-    return {
+  } else if (prior === 2) {
+    plan = {
       tier: 'mute',
       durationMs: POLICE_SANCTION_LADDER.thirdOffenseMs,
       indefinite: false,
       escalateToObservers: false,
       strike,
     };
-  }
-  if (prior === 1) {
-    return {
+  } else if (prior === 1) {
+    plan = {
       tier: 'mute',
       durationMs: POLICE_SANCTION_LADDER.secondOffenseMs,
       indefinite: false,
       escalateToObservers: false,
       strike,
     };
+  } else {
+    plan = {
+      tier: 'mute',
+      durationMs: severity === 'high' ? POLICE_SANCTION_LADDER.firstHighMs : POLICE_SANCTION_LADDER.firstMediumMs,
+      indefinite: false,
+      escalateToObservers: false,
+      strike,
+    };
   }
-  return {
-    tier: 'mute',
-    durationMs: severity === 'high' ? POLICE_SANCTION_LADDER.firstHighMs : POLICE_SANCTION_LADDER.firstMediumMs,
-    indefinite: false,
-    escalateToObservers: false,
-    strike,
-  };
+
+  const statute = statuteIdOrRuleId ? resolveStatuteForRuleId(statuteIdOrRuleId) : null;
+  if (!statute) return plan;
+  const limitMinutes = statute.sanctionGuideline.maxFiniteMinutes ?? POLICE_SANCTION_LADDER.maxFiniteDurationMinutes;
+  if (plan.indefinite && !statute.sanctionGuideline.indefiniteEligible) {
+    return { ...plan, tier: 'mute', durationMs: limitMinutes * 60_000, indefinite: false };
+  }
+  if (!plan.indefinite && plan.durationMs > limitMinutes * 60_000) {
+    return { ...plan, durationMs: limitMinutes * 60_000 };
+  }
+  return plan;
 }
 
 /** Legacy alias for `computeEscalatedSanction`. */
@@ -375,6 +387,14 @@ export class PoliceRuleEngine {
   }
 
   evaluate(input: PoliceMessageInput): PoliceRuleMatch | null {
+    const match = this.detect(input);
+    if (!match) return null;
+    const statute = resolveStatuteForRuleId(match.ruleId);
+    if (!statute || statute.enforcementPosture !== 'punitive') return null;
+    return { ...match, statuteId: statute.id };
+  }
+
+  private detect(input: PoliceMessageInput): Omit<PoliceRuleMatch, 'statuteId'> | null {
     this.pruneExpired(input.nowMs);
     const key = `${input.guildId}:${input.authorId}`;
     const cooldownUntil = this.userCooldowns.get(key) ?? 0;
@@ -387,6 +407,7 @@ export class PoliceRuleEngine {
     // A single harmful post can be removed without detaining the author.
     // Keep removing repeats while case creation is throttled. Never keep the URL itself.
     const strippedOutsideCode = stripCodeSpans(cleaned);
+    const normalizedOutsideCode = strippedOutsideCode.trim().toLowerCase().replace(/\s+/g, ' ');
     const phishing = detectHighConfidencePhishing(strippedOutsideCode);
     const exempt = FLOOD_EXEMPT_CHANNEL_IDS.includes(input.channelId);
     const hazard = phishing.matched ? phishing : exempt ? null : detectChatObliteration(strippedOutsideCode);
@@ -406,7 +427,6 @@ export class PoliceRuleEngine {
       if (!coolingDown) this.userCooldowns.set(key, input.nowMs + POLICE_THRESHOLDS.perUserCooldownMs);
       return {
         ruleId,
-        statuteId: phishing.matched ? 'japan-law-compliance' : 'anti-spam-harassment',
         severity: phishing.matched ? 'high' : 'medium',
         arrestRecommended: repeated,
         deleteMessageRecommended: true,
@@ -416,14 +436,15 @@ export class PoliceRuleEngine {
     }
     if (coolingDown) return null;
 
+    if (exempt) return null;
+
     // 1. Explicit banned words (when enacted into BANNED_WORDS via law amendment; invisible chars stripped)
     for (const word of BANNED_WORDS) {
       const needle = word.trim().toLowerCase();
-      if (needle && normalized.includes(needle)) {
+      if (needle && normalizedOutsideCode.includes(needle)) {
         this.userCooldowns.set(key, input.nowMs + POLICE_THRESHOLDS.perUserCooldownMs);
         return {
           ruleId: 'police/banned-word',
-          statuteId: 'anti-spam-harassment',
           severity: 'medium',
           arrestRecommended: false,
           deleteMessageRecommended: true,
@@ -431,8 +452,6 @@ export class PoliceRuleEngine {
         };
       }
     }
-
-    if (exempt) return null;
 
     // 4. Sliding-window tracking: flood, duplicate, cross-channel broadcast, mass-mention, invite spam
     const hasMassPing = strippedOutsideCode.includes('@everyone') || strippedOutsideCode.includes('@here');
@@ -470,7 +489,6 @@ export class PoliceRuleEngine {
       this.userCooldowns.set(key, input.nowMs + POLICE_THRESHOLDS.perUserCooldownMs);
       return {
         ruleId: 'police/mass-mention-abuse',
-        statuteId: 'anti-spam-harassment',
         severity: 'high',
         arrestRecommended: true,
         deleteMessageRecommended: true,
@@ -484,7 +502,6 @@ export class PoliceRuleEngine {
       this.userCooldowns.set(key, input.nowMs + POLICE_THRESHOLDS.perUserCooldownMs);
       return {
         ruleId: 'police/mass-mention-abuse',
-        statuteId: 'anti-spam-harassment',
         severity: 'high',
         arrestRecommended: totalMentionsInWindow > mentionCount,
         deleteMessageRecommended: true,
@@ -501,7 +518,6 @@ export class PoliceRuleEngine {
         this.userCooldowns.set(key, input.nowMs + POLICE_THRESHOLDS.perUserCooldownMs);
         return {
           ruleId: 'police/cross-channel-spam',
-          statuteId: 'anti-spam-harassment',
           severity: 'high',
           arrestRecommended: true,
           deleteMessageRecommended: true,
@@ -518,7 +534,6 @@ export class PoliceRuleEngine {
           this.userCooldowns.set(key, input.nowMs + POLICE_THRESHOLDS.perUserCooldownMs);
           return {
             ruleId: 'police/cross-channel-spam',
-            statuteId: 'anti-spam-harassment',
             severity: 'high',
             arrestRecommended: true,
             deleteMessageRecommended: true,
@@ -539,7 +554,6 @@ export class PoliceRuleEngine {
         this.userCooldowns.set(key, input.nowMs + POLICE_THRESHOLDS.perUserCooldownMs);
         return {
           ruleId: 'police/invite-spam',
-          statuteId: 'anti-spam-harassment',
           severity: 'medium',
           arrestRecommended: totalInvites > inviteCount,
           deleteMessageRecommended: true,
@@ -553,7 +567,6 @@ export class PoliceRuleEngine {
       this.userCooldowns.set(key, input.nowMs + POLICE_THRESHOLDS.perUserCooldownMs);
       return {
         ruleId: 'police/short-burst-flood',
-        statuteId: 'anti-spam-harassment',
         severity: 'medium',
         arrestRecommended: true,
         deleteMessageRecommended: true,
@@ -567,7 +580,6 @@ export class PoliceRuleEngine {
       this.userCooldowns.set(key, input.nowMs + POLICE_THRESHOLDS.perUserCooldownMs);
       return {
         ruleId: 'police/duplicate-spam',
-        statuteId: 'anti-spam-harassment',
         severity: 'medium',
         arrestRecommended: true,
         deleteMessageRecommended: true,

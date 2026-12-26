@@ -83,6 +83,10 @@ try {
   assert.doesNotMatch(JSON.stringify(await click(open, { user: 'guest' })), /MY_PRIVATE_TEXT/);
   assert.match(JSON.stringify(await click(open, { guild: 'other' })), /見つかりません/);
   assert.match(JSON.stringify(await click(select.custom_id, { selected: 'p-8' })), /見つかりません/);
+  storage.polityDb.prepare('UPDATE proposals SET social_score_json=? WHERE proposal_id=?').run(JSON.stringify({totalActiveCitizens:0,approvalRatePct:100}), 'p-0');
+  const emptyElectorate = JSON.stringify((await click(open)).embeds);
+  assert.match(emptyElectorate, /対象者なし/);
+  assert.doesNotMatch(emptyElectorate, /100%/);
   assert.equal(storage.listSignedHumanActions(guildId, 'p-0').length, 0);
   console.log('[PASS] Native proposals without Web, pagination, private votes, guild scope and stale cards');
 } finally {

@@ -26,7 +26,7 @@ try {
   const unexplained = await file({ arrested: true, arrestReason: '  ' });
   const promotion = await file({ ruleId: 'police/sharing-and-promotion', arrested: true, arrestReason: 'test' });
   for (const c of [unexplained, promotion, { caseId: 'missing' }]) assert.equal((await apply(c)).status, 'failed');
-  const urgent = await file({ arrested: true, arrestReason: '複数のチャンネルで連投が続いている' });
+  const urgent = await file({ arrested: true, arrestCriterionIndex: 1, arrestEvidence: '連投', arrestObservedText: '連投', arrestReason: '複数のチャンネルで連投が続いている' });
   for (const opts of [{ guildId: 'other' }, { targetUserId: 'other' }, { indefinite: true }, { roleId: 'other' }]) {
     assert.equal((await apply(urgent, opts)).status, 'failed');
   }
