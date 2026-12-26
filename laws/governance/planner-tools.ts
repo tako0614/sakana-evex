@@ -45,7 +45,7 @@ export const PLANNER_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'inspect_legal_landscape',
-      description: '基礎法整備・社会機能設計のための法体系スナップショットを取得する（現行SERVER_RULE_GUIDE_ITEMS全文、警察設定、直近の匿名化済み通報/パトロール/不問案件の傾向、稼働中の社会機能モジュール一覧、直近議案の採決結果）。毎サイクル必ず最初に確認すること。',
+      description: '現行の条文概要、警察設定、匿名化した案件、稼働中の機能、採決結果を取得する。',
       parameters: { type: 'object', properties: {} },
     },
   },
@@ -136,7 +136,7 @@ export const PLANNER_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'open_public_deliberation',
-      description: '賛否が割れやすい大きな制度変更の前に #議会 へ公開議論スレッドを立てて市民意見を募る。',
+      description: '賛否が割れやすい大きな制度変更の前に #話し合い へスレッドを立てて市民意見を募る。',
       parameters: {
         type: 'object',
         properties: {
@@ -154,7 +154,7 @@ export const PLANNER_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'read_deliberation_thread',
-      description: '#議会 の公開議論・改正案スレッドの市民コメントを読む。',
+      description: '#話し合い の公開議論・改正案スレッドの市民コメントを読む。',
       parameters: {
         type: 'object',
         properties: { threadId: { type: 'string' }, limit: { type: 'integer' } },
@@ -219,7 +219,7 @@ export const PLANNER_TOOLS: readonly AiToolDefinition[] = [
         properties: {
           summary: {
             type: 'string',
-            description: 'Web議会履歴に公開される簡潔な要約（平易な日本語1〜2文・120文字以内）。ツール名・ファイル名・C(u)・Tierなどの内部用語は禁止。',
+            description: '見直しの履歴に公開される簡潔な要約（平易な日本語1〜2文・120文字以内）。ツール名・ファイル名・C(u)・Tierなどの内部用語は禁止。',
           },
         },
         required: ['summary'],
@@ -1004,10 +1004,10 @@ export function createPlannerToolExecutor(input: {
         durationHours,
       });
       if (!opened) {
-        return JSON.stringify({ ok: false, error: '#議会 フォーラムチャンネルが利用できないため公開議論を作成できませんでした。' });
+        return JSON.stringify({ ok: false, error: '#話し合い フォーラムチャンネルが利用できないため公開議論を作成できませんでした。' });
       }
       deliberationsOpened += 1;
-      actions.push({ tool: name, target: opened.deliberationId, ok: true, detail: `#議会 へ公開議論を開設: ${opened.title}`, atMs: now });
+      actions.push({ tool: name, target: opened.deliberationId, ok: true, detail: `#話し合い へ公開議論を開設: ${opened.title}`, atMs: now });
       return JSON.stringify({ ok: true, deliberationId: opened.deliberationId, threadId: opened.threadId, closesAtIso: new Date(opened.closesAtMs).toISOString() });
     }
 

@@ -63,7 +63,8 @@ function createRealSqliteD1() {
         return { results: db.prepare(normalizedSql).all(...finalParams) };
       },
       _execSync() {
-        db.prepare(normalizedSql).run(...finalParams);
+        const { changes } = db.prepare(normalizedSql).run(...finalParams);
+        return { success: true, meta: { changes } };
       },
     };
   };
@@ -74,11 +75,7 @@ function createRealSqliteD1() {
       return bindStmt(sql);
     },
     async batch(stmts) {
-      const tx = db.transaction(() => {
-        for (const s of stmts) s._execSync();
-      });
-      tx();
-      return stmts.map(() => ({ success: true }));
+      return db.transaction(() => stmts.map((s) => s._execSync()))();
     },
   };
 }
@@ -346,7 +343,7 @@ async function runSecurityAndMinimalConsoleTests() {
     assert.equal((await workerEntry.fetch(new Request('https://sakana.takos.jp/law/1'), env)).status, 404);
     assert.equal((await workerEntry.fetch(new Request('https://sakana.takos.jp/bills'), env)).status, 404);
 
-    // Tab 1 (Root): 議会 (`/<guildId>`) — default landing page, strict CSP, zero inline styles
+    // Tab 1 (Root): 話し合い (`/<guildId>`) — default landing page, strict CSP, zero inline styles
     const homeRes = await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}`), env);
     assert.equal(homeRes.status, 200);
     const csp = homeRes.headers.get('content-security-policy') ?? '';
@@ -358,7 +355,7 @@ async function runSecurityAndMinimalConsoleTests() {
     assert.match(homeHtml, /\/assets\/polity\.css\?v=\d+/);
     assert.equal(homeHtml.includes('verify-chain-btn'), false, 'Parliament view must not mix in audit verifier');
 
-    // `/parliament` alias also renders 議会 cleanly
+    // `/parliament` alias also renders 話し合い cleanly
     const parliamentRes = await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/parliament`), env);
     assert.equal(parliamentRes.status, 200);
     const parliamentHtml = await parliamentRes.text();
@@ -405,8 +402,8 @@ async function runSecurityAndMinimalConsoleTests() {
     assert.equal(courtPublicRes.status, 200);
     const courtPublicHtml = await courtPublicRes.text();
     assert.equal(courtPublicHtml.includes('style="'), false);
-    assert.match(courtPublicHtml, /市民からの違憲審査申立て（事後審査）/);
-    assert.match(courtPublicHtml, /独立評価・憲法整合性ログ/);
+    assert.match(courtPublicHtml, /ルールと憲法についての申立て/);
+    assert.match(courtPublicHtml, /議案の事前チェック/);
     assert.match(courtPublicHtml, /#裁判所/);
     assert.equal(courtPublicHtml.includes('公開晒し禁止'), false, 'Court page must not carry stale private-trial copy');
 
@@ -672,7 +669,7 @@ async function runSecurityAndMinimalConsoleTests() {
     assert.equal(voteRes.status, 303);
     assert.equal(voteRes.headers.get('location'), `/${GUILD_ID}/parliament/prop-demo?voted=1`);
 
-    // Tab 2: 議会 (`/<guildId>/parliament`) unifies proposals, voting & periodic governance sessions
+    // Tab 2: 話し合い (`/<guildId>/parliament`) unifies proposals, voting & periodic governance sessions
     const parliamentFullRes = await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/parliament`, {
       headers: { cookie: `sk_session_${GUILD_ID}=${sessionToken}` },
     }), env);
@@ -703,6 +700,18 @@ async function runSecurityAndMinimalConsoleTests() {
       createdAtMs: Date.now(),
       updatedAtMs: Date.now(),
     });
+    const landing = async (token) => {
+      const res = await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}`, {
+        headers: token ? { cookie: `sk_session_${GUILD_ID}=${token}` } : {},
+      }), env);
+      assert.match(res.headers.get('cache-control'), /no-store/);
+      return res.text();
+    };
+    const personalHome = await landing(sessionToken);
+    assert.match(personalHome, /court\?case=case-web-secret-1#case-case-web-secret-1/);
+    assert.doesNotMatch(personalHome, /PRIVATE_EVIDENCE_ONLY_FOR_ACCUSED/);
+    assert.doesNotMatch(await landing(null), /case-web-secret-1/);
+
     // Public (logged-out) Court page MUST NOT leak personal appeal details, skips unreviewed sandbox_failed bills, and shows human rule labels
     const courtAnonHtml = await (await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/court`), env)).text();
     assert.equal(courtAnonHtml.includes('PRIVATE_EVIDENCE_ONLY_FOR_ACCUSED'), false, 'Logged-out /court must NEVER leak personal case evidence');
@@ -715,6 +724,7 @@ async function runSecurityAndMinimalConsoleTests() {
       { g: GUILD_ID, uid: 'u-other-99', name: 'OtherUser', avatar: null, exp: Math.floor(Date.now() / 1000) + 3600 },
       SESSION_SECRET,
     );
+    assert.doesNotMatch(await landing(otherToken), /case-web-secret-1/);
     const courtOtherHtml = await (
       await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/court`, { headers: { cookie: `sk_session_${GUILD_ID}=${otherToken}` } }), env)
     ).text();
@@ -741,10 +751,12 @@ async function runSecurityAndMinimalConsoleTests() {
       await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/court`, { headers: { cookie: `sk_session_${GUILD_ID}=${sessionToken}` } }), env)
     ).text();
     assert.match(courtOwnerHtml, /PRIVATE_EVIDENCE_ONLY_FOR_ACCUSED/);
+    assert.ok(courtOwnerHtml.includes('/rules#rule-anti-spam-harassment'), 'Case links to the exact synced rule');
+    assert.match(courtOwnerHtml, /申立期限は/);
     assert.match(courtOwnerHtml, /\/court\/cases\/case-web-secret-1\/defense/);
     const defForm = new FormData();
     defForm.set('defense', 'ログ貼り付けの誤爆でした。');
-    const defRes = await workerEntry.fetch(
+    const submitDefense = () => workerEntry.fetch(
       new Request(`https://sakana.takos.jp/${GUILD_ID}/court/cases/case-web-secret-1/defense`, {
         method: 'POST',
         headers: { origin: 'https://sakana.takos.jp', cookie: `sk_session_${GUILD_ID}=${sessionToken}` },
@@ -752,7 +764,11 @@ async function runSecurityAndMinimalConsoleTests() {
       }),
       env,
     );
+    const submissions = await Promise.all([submitDefense(), submitDefense()]);
+    assert.deepEqual(submissions.map((res) => res.status).sort(), [303, 409], 'Only one defense is queued');
+    const defRes = submissions.find((res) => res.status === 303);
     assert.equal(defRes.status, 303);
+    assert.doesNotMatch(await landing(sessionToken), /case-web-secret-1/);
     assert.equal(defRes.headers.get('location'), `/${GUILD_ID}/court?appealed=1`);
 
     const actionsJson = await (
@@ -803,6 +819,10 @@ async function runSecurityAndMinimalConsoleTests() {
     assert.equal(rulesHtml.includes('style="'), false);
     assert.match(rulesHtml, /<h1>ルール<\/h1>/);
     assert.match(rulesHtml, /参加・通報・裁判/);
+    assert.match(rulesHtml, /id="rule-anti-spam-harassment"/);
+    assert.match(rulesHtml, /仮拘束しない場合/);
+    assert.match(rulesHtml, /重大な場合・繰り返した場合/);
+    assert.doesNotMatch(rulesHtml, /いつでも送れます/);
     assert.equal(rulesHtml.includes('<#1269637837041565769>'), false, '/rules must convert Discord channel mentions instead of leaking raw IDs');
     assert.equal(rulesHtml.includes('steps-grid'), false, '/rules must not use bloated 3-step SaaS grid');
 
@@ -930,7 +950,7 @@ async function runSecurityAndMinimalConsoleTests() {
     assert.equal(indefRes.status, 303, 'Indefinite 終身刑 must allow 1-shot Web appeal even after >7 days');
     assert.equal(indefRes.headers.get('location'), `/${GUILD_ID}/court?appealed=1`);
 
-    console.log('[PASS] 5. 5-tab Git-Native Worker Console (ルール / 議会 / 裁判所 / コンテキスト / コード + 法律一覧, UX transparency, strict CSP & anti-IDOR)');
+    console.log('[PASS] 5. 5-tab Git-Native Worker Console (ルール / 話し合い / 裁判所 / コンテキスト / コード + 法律一覧, UX transparency, strict CSP & anti-IDOR)');
 
     await runtime.shutdown();
     storage.close();

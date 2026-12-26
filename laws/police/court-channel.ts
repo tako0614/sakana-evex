@@ -6,12 +6,11 @@ import {
   type ForumChannel,
   type ThreadChannel,
 } from 'discord.js';
-import { POLITY_CONFIG, resolveCourtChannelId, resolvePoliceDryRun } from '../../config.js';
+import { resolveCourtChannelId, resolvePoliceDryRun } from '../../config.js';
 import type { LawExecutionContext } from '../../constitution/types.js';
 import type { PolityStorage } from '../../host/physics/storage.js';
 import { getReadyDiscordClient, NO_MENTIONS, resolveForumTagIds } from '../shared/discord.js';
 import { formatRuleNameJa, formatSeverityJa, sha256Short } from '../shared/polity-utils.js';
-import type { WebPortalSyncApi } from '../society/web-portal/api.js';
 import type { PoliceCase } from './api.js';
 import { formatSanctionMeasureJa } from './roles-sync.js';
 
@@ -20,7 +19,7 @@ import { formatSanctionMeasureJa } from './roles-sync.js';
  *
  * Publishes enforced police cases and appeal verdicts transparently into `#裁判所` (Forum Channel)
  * using native status tags (`処分中` / `処分確定` / `責任なし` / `取消`), with zero `@` pings
- * (`allowedMentions: { parse: [] }`), while keeping Bot DM and Web `/court` always available
+ * (`allowedMentions: { parse: [] }`), while keeping Bot DM available
  * during active role sanctions (`刑務所` / `終身刑`).
  */
 
@@ -88,11 +87,6 @@ export async function syncPoliceCaseCourtThread(
   const appealed = Boolean(options.appealed);
   const hasDefense = Boolean(policeCase.defenseText && policeCase.defenseText.trim().length > 0);
   const isPreTrial = policeCase.status === 'awaiting_defense';
-  const portal = ctx.services.get<WebPortalSyncApi>('society/web-portal');
-  const courtUrl = `${
-    portal?.courtUrl?.(policeCase.guildId) ??
-    `${POLITY_CONFIG.web.publicUrl.replace(/\/+$/, '')}/${encodeURIComponent(policeCase.guildId)}/court`
-  }#case-${encodeURIComponent(policeCase.caseId)}`;
 
   const ruleLabel = formatRuleNameJa(policeCase.ruleId);
   const statusLabel =
@@ -105,9 +99,9 @@ export async function syncPoliceCaseCourtThread(
         : policeCase.status === 'revoked'
           ? '解除済み'
           : appealed
-            ? '有罪確定（異議棄却）'
+            ? '再審終了（有罪）'
             : options.defaultTrial
-              ? '有罪確定'
+              ? '有罪（異議申し立て可）'
               : options.trialCompleted || hasDefense
                 ? '有罪確定'
                 : '処分中';
@@ -152,7 +146,7 @@ export async function syncPoliceCaseCourtThread(
             : '';
 
   const dryRunBanner = resolvePoliceDryRun()
-    ? '-# テスト運用中のため、実際のロール変更・削除は行いません。'
+    ? '-# テスト中です。新たな制限ロールの付与や投稿の削除は行いません。'
     : '';
   const lines = [
     `### ${ruleLabel}`,
@@ -164,7 +158,7 @@ export async function syncPoliceCaseCourtThread(
     policeCase.verdictReason ? `\n**${isPreTrial ? '起訴理由' : '判決理由'}**\n${policeCase.verdictReason.slice(0, 400)}` : '',
     policeCase.defenseText ? `\n**弁明・異議申し立て**\n${policeCase.defenseText.slice(0, 450)}` : '',
     isPreTrial
-      ? '\n-# 下のボタン・このスレッドへの返信・Bot DM・Web裁判所から弁明を提出すると即審理します（24時間無応答で自動審理）。'
+      ? '\n-# 弁明は1回限りです。返信やDMは確認後に提出されます。弁明がなくても期限後に証拠をもとに審理します。'
       : !hasDefense && policeCase.status === 'sanctioned'
         ? '\n-# 下のボタン・Bot DM・Web裁判所から1回限り異議申し立てできます（元の処分より重くなりません）。'
         : '',
@@ -175,13 +169,12 @@ export async function syncPoliceCaseCourtThread(
   if (canOpenDefenseBtn) {
     actionButtons.push(
       new ButtonBuilder()
-        .setCustomId(`polity:court:appeal:${policeCase.guildId}:${policeCase.caseId}`)
+        .setCustomId(`polity:court:${isPreTrial ? 'defense' : 'appeal'}:${policeCase.guildId}:${policeCase.caseId}`)
         .setLabel(isPreTrial ? '弁明する' : '異議申し立て')
         .setStyle(ButtonStyle.Primary),
     );
   }
-  actionButtons.push(new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('Web裁判所').setURL(courtUrl));
-  const components = [new ActionRowBuilder<ButtonBuilder>().addComponents(...actionButtons)];
+  const components = actionButtons.length > 0 ? [new ActionRowBuilder<ButtonBuilder>().addComponents(...actionButtons)] : [];
   const nextHash = sha256Short(`${policeCase.status}|${appealed}|${Boolean(options.trialCompleted)}|${content}`);
 
   if (!existing?.threadId) {

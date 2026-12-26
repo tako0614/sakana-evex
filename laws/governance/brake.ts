@@ -17,7 +17,7 @@ export { postGovernanceChannelNotice };
  * Constitutional Gate Bridge, Watchdog A/B Enactment & Public Channel Synchronization (`laws/governance/brake.ts`).
  *
  * - Single privileged Watchdog path: ALWAYS invokes `ctx.host.watchdog.call(...)` (Watchdog IPC).
- * - Syncs proposals to public `#議会` (Forum with live voting buttons), `#投票` (Voting card),
+ * - Syncs proposals to public `#話し合い` (Forum with live voting buttons), `#投票` (Voting card),
  *   `#裁判所` (Constitutional Review Forum), and `#記録` (Archival outcome log).
  */
 

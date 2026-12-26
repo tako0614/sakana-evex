@@ -12,7 +12,7 @@ import type { LawExecutionContext } from '../../constitution/types.js';
 import type { PolityStorage } from '../../host/physics/storage.js';
 import { getReadyDiscordClient, NO_MENTIONS } from '../shared/discord.js';
 import {
-  applyPoliceSanction,
+  holdPendingObserverBan,
   clearStrippedRolesRecord,
   filePoliceCase,
   revokePoliceSanction,
@@ -218,16 +218,7 @@ export async function handleDualObserverBanRegistered(
   const client = getReadyDiscordClient(ctx);
 
   // Immediately isolate target with provisional `刑務所` role + strip ALL other removable roles (NO DM!)
-  const provisional = await applyPoliceSanction(ctx, storage, {
-    guildId: ev.guildId,
-    caseId: ev.requestId,
-    targetUserId: ev.targetUserId,
-    kind: 'role',
-    sanctionTier: 'mute',
-    indefinite: false,
-    durationMs: Math.max(60_000, ev.expiresAtMs - now),
-    reason: `Observer /ban 承認待ち仮制限（申請者: ${ev.requesterUserId}）: ${ev.reason.slice(0, 140)}`,
-  });
+  const provisional = await holdPendingObserverBan(ctx, storage, ev);
   const provisionalApplied = provisional.status === 'active';
 
   const draft: ObserverBanRequestRecord = {

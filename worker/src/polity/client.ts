@@ -94,13 +94,13 @@ export const POLITY_CLIENT_JS = `(() => {
       }
       ev.preventDefault();
       pendingConfirmBtn = btn;
+      confirmOk.textContent = btn.textContent.trim() || '実行する';
       confirmMsg.textContent = btn.getAttribute('data-confirm') || 'この操作を実行しますか？';
       if (typeof confirmDialog.showModal === 'function') {
         confirmDialog.showModal();
       } else if (window.confirm(confirmMsg.textContent)) {
-        btn.setAttribute('data-confirmed-once', '1');
         if (form && typeof form.requestSubmit === 'function') form.requestSubmit(btn);
-        else btn.click();
+        else { btn.setAttribute('data-confirmed-once', '1'); btn.click(); }
       }
     });
     confirmCancel.addEventListener('click', () => {
@@ -112,10 +112,9 @@ export const POLITY_CLIENT_JS = `(() => {
       pendingConfirmBtn = null;
       if (typeof confirmDialog.close === 'function') confirmDialog.close();
       if (!btn) return;
-      btn.setAttribute('data-confirmed-once', '1');
       const form = btn.form;
       if (form && typeof form.requestSubmit === 'function') form.requestSubmit(btn);
-      else btn.click();
+      else { btn.setAttribute('data-confirmed-once', '1'); btn.click(); }
     });
   }
 
@@ -564,20 +563,21 @@ export const POLITY_CLIENT_JS = `(() => {
     });
   }
 
-  // Context C(u) char counter, progress bar, unsaved guard & draft restore
+  // Context editor state, unsaved guard & draft restore
   const ctxForm = document.getElementById('citizen-context-form');
   const ctxTextarea = document.getElementById('citizen-context-input');
   const ctxCounter = document.getElementById('citizen-context-counter');
   const ctxProgress = document.getElementById('citizen-context-progress');
   const unsavedPill = document.getElementById('unsaved-indicator');
+  let contextHasPendingEdits = () => false;
   if (ctxForm && ctxTextarea && ctxCounter) {
     const maxLen = Number(ctxTextarea.getAttribute('maxlength') || 2000);
     const autoCheckbox = ctxForm.querySelector('input[name="autoUpdate"]');
     const initialText = ctxTextarea.value;
     const initialChecked = autoCheckbox ? autoCheckbox.checked : true;
     let isSubmitting = false;
-    const isDirty = () =>
-      !isSubmitting && (ctxTextarea.value !== initialText || (autoCheckbox ? autoCheckbox.checked !== initialChecked : false));
+    contextHasPendingEdits = () => ctxTextarea.value !== initialText || (autoCheckbox ? autoCheckbox.checked !== initialChecked : false);
+    const isDirty = () => !isSubmitting && contextHasPendingEdits();
     const updateState = () => {
       const len = ctxTextarea.value.length;
       ctxCounter.textContent = len + ' / ' + maxLen;
@@ -587,7 +587,14 @@ export const POLITY_CLIENT_JS = `(() => {
     updateState();
     ctxTextarea.addEventListener('input', updateState);
     if (autoCheckbox) autoCheckbox.addEventListener('change', updateState);
-    ctxForm.addEventListener('submit', () => { isSubmitting = true; });
+    ctxForm.addEventListener('submit', (ev) => {
+      if (typeof ctxForm.checkValidity === 'function' && !ctxForm.checkValidity()) {
+        ev.preventDefault();
+        if (typeof ctxForm.reportValidity === 'function') ctxForm.reportValidity();
+        return;
+      }
+      isSubmitting = true;
+    });
     window.addEventListener('beforeunload', (ev) => {
       if (isDirty()) {
         ev.preventDefault();
@@ -627,7 +634,15 @@ export const POLITY_CLIENT_JS = `(() => {
         const data = await res.json();
         if (data && (data.hasEffectiveText || data.hasAutoDraft) && Number(data.updatedAtMs || 0) > initialUpdatedAt) {
           window.clearInterval(pollTimer);
-          window.location.replace(window.location.pathname);
+          if (contextHasPendingEdits()) {
+            const statusEl = document.getElementById('context-poll-status');
+            if (statusEl) {
+              statusEl.className = 'notice warn';
+              statusEl.textContent = '発言からの更新が完了しました。未保存の編集は画面に残しています。確認してから保存してください。';
+            }
+          } else {
+            window.location.replace(window.location.pathname);
+          }
         }
       } catch {}
     }, 3000);
@@ -662,6 +677,19 @@ export const POLITY_CLIENT_JS = `(() => {
     }, 3000);
   }
 
+  // A background verdict must never erase a different defense or petition being drafted.
+  const refreshCourt = () => {
+    const editing = Array.from(document.querySelectorAll('.court-textarea, #petition-subject'))
+      .some((field) => field.value !== field.defaultValue);
+    if (editing) {
+      const notice = document.getElementById('court-refresh');
+      if (notice) notice.classList.remove('hidden');
+      return;
+    }
+    const focus = courtQuery.get('case');
+    window.location.replace(window.location.pathname + (focus ? '?case=' + encodeURIComponent(focus) : '') + (window.location.hash || ''));
+  };
+
   // Auto-poll /api/my-cases when redirected to /court?appealed=1 or ?defended=1
   const courtPanel = document.getElementById('court-cases-panel');
   const courtQuery = new URLSearchParams((window.location && window.location.search) || '');
@@ -681,7 +709,7 @@ export const POLITY_CLIENT_JS = `(() => {
         const statusEl = document.getElementById('court-poll-status');
         if (statusEl) {
           statusEl.className = 'notice warn';
-          statusEl.textContent = '再審の反映に少し時間がかかっています。数十秒後にページを再読み込みしてください。';
+          statusEl.textContent = '審理を続けています。結果はこの画面で確認できます。';
         }
         return;
       }
@@ -691,7 +719,7 @@ export const POLITY_CLIENT_JS = `(() => {
         const data = await res.json();
         if (data && !data.hasPending && Number(data.latestUpdatedAtMs || 0) > initialCaseUpdated) {
           window.clearInterval(courtTimer);
-          window.location.replace(window.location.pathname);
+          refreshCourt();
         }
       } catch {}
     }, 3000);
@@ -724,7 +752,7 @@ export const POLITY_CLIENT_JS = `(() => {
         const data = await res.json();
         if (data && !data.hasPending && Number(data.latestUpdatedAtMs || 0) > initialPetUpdated) {
           window.clearInterval(petTimer);
-          window.location.replace(window.location.pathname);
+          refreshCourt();
         }
       } catch {}
     }, 3000);

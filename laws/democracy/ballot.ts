@@ -587,6 +587,7 @@ export async function runFinalProposalBallot(options: {
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     const flushTx = storage.polityDb.transaction(() => {
+      storage.setLawKv('democracy', `ballot_title:${guildId}:${proposalKey}`, proposal.title.slice(0, 100), now);
       for (const [uid, rec] of pendingCacheWrites.entries()) {
         insertStmt.run(guildId, proposalKey, uid, rec.contextHash, rec.cachedScore, rec.cachedWeight, rec.reason, now);
       }

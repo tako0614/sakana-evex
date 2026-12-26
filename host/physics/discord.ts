@@ -117,17 +117,17 @@ function extractActionPayload(
   } catch {
     return null;
   }
-  const isDelete = text.trim().length === 0;
+  if (!text.trim()) return null;
   return {
     actionId: `discord:${interaction.id}:${randomUUID().slice(0, 8)}`,
-    kind: isDelete ? 'citizen_context_delete' : 'citizen_context_edit',
+    kind: 'citizen_context_edit',
     guildId,
     actorUserId: interaction.user.id,
     actorRoleIds: roleIds,
     targetId: interaction.user.id,
     source: 'discord',
     timestampMs: Date.now(),
-    data: isDelete ? {} : { text },
+    data: { text },
   };
 }
 
@@ -384,7 +384,7 @@ export class DiscordPhysicsGateway {
               : interaction.isModalSubmit()
                 ? 'modal'
                 : 'command';
-      const nameOrId = interaction.isChatInputCommand() || interaction.isAutocomplete()
+      const nameOrId = interaction.isChatInputCommand() || interaction.isAutocomplete() || interaction.isMessageContextMenuCommand?.()
         ? interaction.commandName
         : 'customId' in interaction
           ? interaction.customId

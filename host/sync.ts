@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { POLITY_CONFIG, resolveArrestSanctionRoleId, resolveVoteChannelId } from '../config.js';
+import { POLITY_CONFIG, resolveArrestSanctionRoleId, resolvePoliceDryRun, resolveVoteChannelId } from '../config.js';
 import { classifyAmendmentTier } from '../constitution/amendment.js';
 import { computeAuditHash, GENESIS_AUDIT_HASH, type AuditBlock } from '../constitution/audit.js';
 import { INITIAL_CONSTITUTION } from '../constitution/charter.js';
@@ -273,8 +273,10 @@ export async function syncWebPortalMetadata(options: {
       key: 'rules',
       value: {
         activeCommit,
+        dryRun: resolvePoliceDryRun(),
         items: INITIAL_SERVER_STATUTES.map((statute) => ({
           id: statute.id,
+          detectorRuleIds: [...statute.detectorRuleIds],
           articleNo: statute.articleNo,
           title: statute.title,
           lines: [...statute.publicLines],
@@ -295,7 +297,7 @@ export async function syncWebPortalMetadata(options: {
     })
     .catch(() => {});
 
-  // 2c. Open Public Deliberations (`#議会` pre-draft discussions) for Web `/<guildId>/parliament` & `/rules`
+  // 2c. Open Public Deliberations (`#話し合い` pre-draft discussions) for Web `/<guildId>/parliament` & `/rules`
   if (storage?.polityDb) {
     const openDelibs = listPublicDeliberations(storage, options.guildId)
       .filter((d) => d.status === 'open')

@@ -34,9 +34,9 @@ export interface AmendmentPlan {
   readonly targetPaths: readonly string[];
   /** Originating GovernanceCycleRecord runId so post-slot-switch resumes append to the same cycle record. */
   readonly cycleRunId?: string;
-  /** Optional `#議会` public deliberation ID that preceded this amendment (reuses the same Forum thread!). */
+  /** Optional `#話し合い` public deliberation ID that preceded this amendment (reuses the same Forum thread!). */
   readonly deliberationId?: string;
-  /** Optional `#議会` Forum thread ID for the preceding deliberation. */
+  /** Optional `#話し合い` Forum thread ID for the preceding deliberation. */
   readonly deliberationThreadId?: string;
   /** Optional `#裁判所` unconstitutional petition ID remediated by this amendment. */
   readonly petitionId?: string;

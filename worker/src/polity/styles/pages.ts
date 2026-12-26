@@ -35,14 +35,19 @@ export const PAGES_CSS = `
   padding: 16px 22px;
   border-bottom: 1px solid var(--border-soft);
 }
+.rule-list-item[id], #help { scroll-margin-top: 90px; overflow-wrap: anywhere; }
+.rule-list-item:target { box-shadow: inset 3px 0 var(--ink); background: var(--canvas); }
+.rule-anchor { color: inherit; }
+.rule-number { margin-right: 10px; font-size: 12px; color: var(--muted); white-space: nowrap; }
 .rule-list-item:last-child { border-bottom: 0; }
 .rule-list-item h2,
 .rule-list-item h3 { font-size: 14.5px; font-weight: 600; }
 .rule-list-item p { margin: 5px 0 0; font-size: 13.5px; color: var(--ink-2); line-height: 1.7; }
 .rule-detail-fold {
-  margin-top: 10px;
+  margin-top: 4px;
 }
 .rule-detail-fold > summary {
+  min-height: 36px;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
@@ -321,6 +326,14 @@ a.git-ref-pill:hover { border-color: var(--border-strong); color: var(--ink); te
 .diff-hunk { background: var(--diff-hunk-bg); color: var(--diff-hunk-ink); }
 
 /* ---------- Context Writing Room ---------- */
+.context-state { margin-bottom: 14px; padding: 16px 20px; }
+.context-state > p { margin: 8px 0 0; line-height: 1.6; }
+.context-eligibility-help { margin-top: 10px; }
+.context-eligibility-help > summary { color: var(--muted); cursor: pointer; font-size: 12px; }
+.context-eligibility-help > p { margin: 6px 0 0; line-height: 1.6; }
+.context-danger { display: flex; align-items: center; gap: 10px; }
+.context-danger > summary { color: var(--muted); cursor: pointer; font-size: 12px; }
+.context-danger:not([open]) > button { display: none; }
 .editor-card { overflow: hidden; }
 .editor-top {
   padding: 16px 24px;

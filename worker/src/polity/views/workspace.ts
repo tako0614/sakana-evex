@@ -521,7 +521,7 @@ export function renderGitCommitDetailView(input: {
         input.linkedProposal
           ? `<div class="case-section">
               <a class="quiet-link" href="${base}/parliament/${esc(input.linkedProposal.proposal_id)}">
-                関連する議会議案: <strong>${esc(input.linkedProposal.title)}</strong> →
+                関連する改正案: <strong>${esc(input.linkedProposal.title)}</strong> →
               </a>
               <span class="ml-xs">${statusPill(input.linkedProposal.status, input.linkedProposal.tier)}</span>
             </div>`

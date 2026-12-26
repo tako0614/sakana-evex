@@ -138,6 +138,11 @@ export const SANDBOX_CODING_TOOLS: readonly AiToolDefinition[] = [
   },
 ];
 
+export const proposalTextFields = {
+  title: { type: 'string', description: 'メンバー向けの平易な日本語の題名（32文字以内）' },
+  summary: { type: 'string', description: '誰に何が変わるか、対象外は何かを平易な日本語で説明する（140文字以内）' },
+};
+
 const LEGISLATOR_TOOLS: readonly AiToolDefinition[] = [
   ...SANDBOX_CODING_TOOLS,
   ...JAPAN_LAW_TOOLS,
@@ -169,14 +174,7 @@ const LEGISLATOR_TOOLS: readonly AiToolDefinition[] = [
       parameters: {
         type: 'object',
         properties: {
-          title: {
-            type: 'string',
-            description: '一般メンバーが3秒で内容を理解できる平易な日本語タイトル（最大32文字。ファイル名・関数名・官僚表現は禁止）',
-          },
-          summary: {
-            type: 'string',
-            description: '一般メンバー向けに「何が変わるか・対象外」を平易な日本語1〜2文（最大140文字。内部実装やテスト報告は禁止）',
-          },
+          ...proposalTextFields,
         },
         required: ['title', 'summary'],
       },
@@ -268,11 +266,10 @@ export async function legislatePlanInSandbox(
       maxToolOutputChars: 12_000,
       systemPrompt: [
         UNTRUSTED_DATA_SYSTEM_RULE,
-        'あなたは Sakana Polity OS の立法起草エンジニアです。与えられた改正計画を最小限でクリーンな TypeScript パッチとして実装し、検証して提出してください。',
-        '制約:',
+        '改正計画を実装し、テストと解説を更新する。',
         '- 編集可: `constitution/**` / `laws/**` / `worker/src/polity/**` / `tests/**`（`host/**`・`config.ts`・秘密ファイルは不可）。',
         '- `constitution/**` は外部 import 禁止（閉包厳守）＋ `CONSTITUTION.md` 同期。`laws/<domain>/**` の仕様変更は同ドメインの `LAW.md` も同時更新。`worker/src/polity/**` はインライン `style="` 禁止。',
-        '- テストを追加/更新し、`git_diff` と `run_verify` を通してから `submit_proposal` を呼ぶ。`title`（32字以内）と `summary`（140字以内・1〜2文）は一般メンバーが3秒で分かる平易な日本語だけで書く。日本国法令を参照する場合は `search_japan_laws` / `read_japan_law_article` で実在の条文を確認すること。差し戻されたら理由を見て修正再提出し、困難なら `abort_proposal` で中止する。',
+        '法令を引用する場合は原文を確認する。git_diff と run_verify で検証後に submit_proposal を呼ぶ。差し戻しの理由を解消できない場合は abort_proposal で中止する。',
       ].join('\n'),
       userPrompt: [
         `【隔離開発環境】\n${JSON.stringify(devEnvInfo)}`,

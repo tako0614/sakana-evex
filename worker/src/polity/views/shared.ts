@@ -149,7 +149,14 @@ export interface AnonymousBallotEvalRow {
   readonly reason: string;
 }
 
+export interface RuleGuideMeta {
+  readonly activeCommit?: string;
+  readonly dryRun?: boolean;
+  readonly items?: RuleGuideItemMeta[];
+}
+
 export interface RuleGuideItemMeta {
+  readonly detectorRuleIds?: readonly string[];
   readonly id: string;
   readonly articleNo?: number;
   readonly title: string;
@@ -360,7 +367,9 @@ export function flashErrorMessage(code: string | undefined): string | null {
     case 'invalid_choice':
       return '現在の議案状態では選択できない操作です。';
     case 'appeal_closed':
-      return 'この案件はすでに審理済み・確定済み、または提出期限（7日）を過ぎています。';
+      return 'すでに提出済みか、受付が終了しています。案件の状態をご確認ください。';
+    case 'defense_too_long':
+      return '提出できるのは1,800文字までです。';
     case 'empty_defense':
       return '弁明・異議申し立ての内容を入力してください。';
     case 'empty_context':

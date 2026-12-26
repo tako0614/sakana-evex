@@ -1,21 +1,17 @@
+import { TRIAL_DEFENSE_WINDOW_MS, detentionReason, detentionFields, readRuleFile, reviewPrompt, ruleFileParameters } from './procedure.js';
 import type { Message } from 'discord.js';
 import { resolvePoliceDryRun } from '../../config.js';
 import type { AiToolDefinition, LawExecutionContext } from '../../constitution/types.js';
-import { UNTRUSTED_DATA_SYSTEM_RULE, wrapUntrustedData } from '../../host/physics/prompt-guard.js';
+import { wrapUntrustedData } from '../../host/physics/prompt-guard.js';
 import type { PolityStorage } from '../../host/physics/storage.js';
 import { runAgentLoop } from '../shared/agent-loop.js';
 import { NO_MENTIONS } from '../shared/discord.js';
-import {
-  readPublicMessageContext,
-  readUserCaseHistory,
-  safeReadPublicRepoFile,
-} from '../shared/investigate-tools.js';
-import { executeJapanLawTool, isJapanLawToolName, JAPAN_LAW_TOOLS } from '../shared/japan-law-tools.js';
+import { readPublicMessageContext, readUserCaseHistory } from '../shared/investigate-tools.js';
+import { executeJapanLawTool, isJapanLawToolName, JAPAN_LAW_TOOLS, verifiedArticleCitations } from '../shared/japan-law-tools.js';
 import type { ArchiveLawApi } from '../society/archive/api.js';
 import type { PoliceLawApi } from './api.js';
-import { ARREST_NECESSITY_RULE, TRIAL_DEFENSE_WINDOW_MS } from './cases.js';
 import type { RealtimeRiskSignal } from './signals.js';
-import { formatSingleStatuteForPrompt, getStatuteById, PROMO_CHANNEL_ID } from './statutes.js';
+import { getStatuteById } from './statutes.js';
 
 /**
  * Real-Time Contextual AI Triage (`laws/police/triage.ts`).
@@ -69,7 +65,7 @@ const BASE_TRIAGE_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'read_message_context',
-      description: '対象発言のさらに広い前後文脈を読み、冗談・引用・技術議論・救助相談なのか実害ある違反なのかを確認する。',
+      description: '公開チャンネルで対象発言の前後の会話を読む。',
       parameters: {
         type: 'object',
         properties: {
@@ -94,18 +90,15 @@ const BASE_TRIAGE_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'read_statute_details',
-      description: '現行の内部法典（statutes.ts）や即時ルール実装（rules.ts）を読んで基準を確認する。',
-      parameters: {
-        type: 'object',
-        properties: { file: { type: 'string', enum: ['statutes.ts', 'rules.ts', 'LAW.md'] } },
-      },
+      description: '現行の条文・手続・検知コード・解説を読む。',
+      parameters: ruleFileParameters,
     },
   },
   {
     type: 'function',
     function: {
       name: 'decide_realtime_triage',
-      description: '文脈と該当条文（特に対象外・明示的免責）を照合した最終判断を確定する。迷う場合・冗談・技術議論・ニュース・相談は必ず dismiss とする。',
+      description: '検知した投稿への対応を記録する。',
       parameters: {
         type: 'object',
         properties: {
@@ -115,11 +108,7 @@ const BASE_TRIAGE_TOOLS: readonly AiToolDefinition[] = [
             description: 'dismiss=不問（静かに終了）, soft_nudge=非処罰の案内・誤貼付保護のみ, indict=明白な違反として裁判へ起訴',
           },
           severity: { type: 'string', enum: ['low', 'medium', 'high'] },
-          arrestNeeded: {
-            type: 'boolean',
-            description: 'indict 時のみ有効。原則 false（在宅起訴）。進行中の実害（個人情報晒し継続・切迫した詐欺や攻撃手配等）を今すぐ止める緊急時のみ true。',
-          },
-          arrestReason: { type: 'string', description: 'arrestNeeded=true の場合の具体的理由（最大120文字）' },
+          ...detentionFields,
           nudgeMessage: {
             type: 'string',
             description: 'soft_nudge 時に本人に伝える簡潔で丁寧な1〜2文の案内（例: 秘密鍵の再発行案内や #宣伝 チャンネル案内）',
@@ -259,6 +248,7 @@ export async function triageRealtimeSignal(
     const tools: readonly AiToolDefinition[] = statute.sanctionGuideline.japanLawVerifyRequired
       ? [...BASE_TRIAGE_TOOLS, ...JAPAN_LAW_TOOLS]
       : BASE_TRIAGE_TOOLS;
+    let verifiedJapanLawArticle = false;
 
     interface TriageToolDecision {
       readonly decision: 'dismiss' | 'soft_nudge' | 'indict';
@@ -269,13 +259,6 @@ export async function triageRealtimeSignal(
       readonly reason: string;
     }
 
-    const extraSignalGuidance =
-      input.signal.signalKind === 'credential-leak'
-        ? '【重要：秘密文字列（トークン・APIキー）の扱い】本人がうっかり自分のトークンや API キーを貼ってしまった誤貼付の場合は処罰対象外（第1条明示免責）なので、必ず `decision: "soft_nudge"` を選び「誤貼付の保護・再発行の案内」を行ってください。他人の認証情報を悪意で晒していることが明白な場合のみ `decision: "indict"` を選びます。'
-        : input.signal.signalKind === 'off-channel-promo'
-          ? `【重要：第5条（案内優先）の扱い】自然な記事共有・自作ツール紹介・友達招待は第5条の明示免責なので必ず \`decision: "dismiss"\`。文脈に無関係な商業宣伝・サーバー勧誘であっても初回は処罰せず \`decision: "soft_nudge"\`（<#${PROMO_CHANNEL_ID}> への穏やかな案内のみ）を選んでください。`
-          : '';
-
     const outcome = await runAgentLoop<TriageToolDecision>({
       ctx,
       guildId: input.guildId,
@@ -285,20 +268,7 @@ export async function triageRealtimeSignal(
       maxTurns: MAX_TRIAGE_TURNS,
       maxOutputTokens: 1800,
       maxToolOutputChars: 5000,
-      systemPrompt: [
-        UNTRUSTED_DATA_SYSTEM_RULE,
-        'あなたは Sakana Polity OS 警察のリアルタイム一次審査（文脈トリアージ）エージェントです。',
-        '決定論的シグナル検知器が拾った発言を、前後会話と該当条文の詳細定義（特に「対象外・明示的免責」）に照らして精査し、`decide_realtime_triage` で即座に判断してください。',
-        `【審査対象の条文定義】\n${formatSingleStatuteForPrompt(statute)}`,
-        ARREST_NECESSITY_RULE,
-        extraSignalGuidance,
-        '厳守原則:',
-        '1. **誤検知ゼロを最優先**（疑わしきは罰せず）。雑談・軽口・冗談・悪ノリ・ニュース共有・技術議論・セキュリティ解説・引用・悩み相談/SOS・自然なツール紹介は必ず `decision: "dismiss"` にして静かに終了すること。',
-        '2. `decision: "indict"` を選べるのは、上記条文の構成要件に明白に該当し、どの明示免責にも当たらない場合のみ。日本国法令違反で起訴する場合は必ず `search_japan_laws` / `read_japan_law_article` で実在条文を確認して理由に条番号を明記すること。',
-        '3. 起訴時でも原則 `arrestNeeded: false`（在宅起訴）。進行中の実害（個人情報晒し継続・詐欺リンク・切迫した攻撃手配等）を今すぐ止めなければ被害が広がる場合に限り `arrestNeeded: true` を選ぶこと。',
-      ]
-        .filter(Boolean)
-        .join('\n\n'),
+      systemPrompt: reviewPrompt('triage', statute),
       userPrompt: [
         `検知シグナル: ${input.signal.signalKind}（信頼度: ${input.signal.confidence} / 手掛かり: ${input.signal.matchedCues.join(', ')}）`,
         `概要: ${input.signal.summary}`,
@@ -332,15 +302,8 @@ export async function triageRealtimeSignal(
                 3500,
               ).block,
             };
-          case 'read_statute_details': {
-            const file =
-              args.file === 'rules.ts'
-                ? 'laws/police/rules.ts'
-                : args.file === 'LAW.md'
-                  ? 'laws/police/LAW.md'
-                  : 'laws/police/statutes.ts';
-            return { output: safeReadPublicRepoFile(ctx.host.repoDir, file, 1, 240) };
-          }
+          case 'read_statute_details':
+            return { output: readRuleFile(ctx.host.repoDir, args) };
           case 'decide_realtime_triage': {
             const rawDec = String(args.decision ?? '').trim();
             if (rawDec !== 'dismiss' && rawDec !== 'soft_nudge' && rawDec !== 'indict') {
@@ -364,7 +327,9 @@ export async function triageRealtimeSignal(
           }
           default:
             if (isJapanLawToolName(name)) {
-              return { output: await executeJapanLawTool(ctx, name, args) };
+              const result = await executeJapanLawTool(ctx, name, args);
+              verifiedJapanLawArticle ||= verifiedArticleCitations(name, result).length > 0;
+              return { output: result };
             }
             return { output: { ok: false, error: `Unknown tool: ${name}` } };
         }
@@ -380,22 +345,31 @@ export async function triageRealtimeSignal(
       };
     }
 
+    // Statutes that require Japanese-law verification cannot be indicted from model memory alone.
+    // The official article lookup must have succeeded during this triage run.
+    if (decisionObj.decision === 'indict' && statute.sanctionGuideline.japanLawVerifyRequired && !verifiedJapanLawArticle) {
+      return {
+        ran: true,
+        decision: 'dismiss',
+        reason: 'required_law_article_not_verified',
+      };
+    }
+
     // Code-level statute guardrail: `guidance_first` statutes MUST NOT arrest, and downgrade first-time indict -> soft_nudge.
     let finalDecision = decisionObj.decision;
-    let finalArrest = statute.enforcementPosture === 'guidance_first' ? false : decisionObj.arrestNeeded;
+    const arrestReason = detentionReason(decisionObj.arrestNeeded, decisionObj.arrestReason, statute.id);
+    const finalArrest = Boolean(arrestReason);
     if (
       statute.enforcementPosture === 'guidance_first' &&
       finalDecision === 'indict' &&
-      !hadRecentNudge &&
-      priorCases.cases.length === 0
+      !hadRecentNudge
     ) {
       finalDecision = 'soft_nudge';
-      finalArrest = false;
     }
 
     if (finalDecision === 'soft_nudge') {
       const lastNudge = lastSoftNudgeByKey.get(priorNudgeKey) ?? 0;
-      if (now - lastNudge < SOFT_NUDGE_COOLDOWN_MS) {
+      if (lastNudge > 0 && now - lastNudge < SOFT_NUDGE_COOLDOWN_MS) {
         return { ran: true, decision: 'dismiss', reason: 'soft_nudge_cooldown' };
       }
       lastSoftNudgeByKey.set(priorNudgeKey, now);
@@ -404,7 +378,7 @@ export async function triageRealtimeSignal(
       const defaultNudge =
         input.signal.signalKind === 'credential-leak'
           ? 'トークンや API キーに見える文字列を検知しました。誤貼付の場合はメッセージを削除し、念のためキーを再発行してください（処罰対象ではありません）。'
-          : `本格的な宣伝やサーバー勧誘は <#${PROMO_CHANNEL_ID}> のご利用をお願いします（通常の共有や友達招待は自由です）。`;
+          : statute.publicLines.join(' ');
       const nudgeText = decisionObj.nudgeMessage || defaultNudge;
 
       if (resolvePoliceDryRun()) {
@@ -462,9 +436,7 @@ export async function triageRealtimeSignal(
       await input.rawMessage.delete().catch(() => {});
     }
 
-    const arrestReason = finalArrest
-      ? decisionObj.arrestReason || `進行中の${statute.title}違反による実害拡大を防ぐため判決まで仮拘束`
-      : null;
+
     const evidenceSummary = `${decisionObj.reason}\n検知シグナル: ${input.signal.signalKind}\n対象発言: ${input.content.trim().slice(0, 500)}`.slice(0, 950);
 
     const filed = await input.api.fileCase({

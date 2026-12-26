@@ -49,6 +49,8 @@ const ATTACK_ACTION_RE =
   /(?:やり方|手順|ツール(?:配布|売|共有|URL)|poc(?:配布|リンク)|募集|一緒に|しかけよう|落とそう|攻撃しよう|売ります|買います|譲ります|代行|入手先|ダウンロード先|ここに貼る|dm来て)/i;
 const CONCRETE_THREAT_RE =
   /(?:殺害予告|爆破予告|放火予告|犯行声明|(?:明日|今日|今夜|これから).{0,18}(?:刺しに行く|殺しに行く|爆破する|家に押し入))/;
+const FICTIONAL_THREAT_QUOTE_RE =
+  /「[^「」\n]{1,160}」(?:は|が|という|っていう|って)?(?:映画|ドラマ|小説|漫画|ゲーム)の(?:台詞|せりふ|セリフ|引用)|(?:映画|ドラマ|小説|漫画|ゲーム)の(?:台詞|せりふ|セリフ|引用)(?:で|の|は)?「[^「」\n]{1,160}」/g;
 
 // OD / self-harm / illegal drug encouragement or sourcing (requires substance/OD cue + encouragement/sourcing cue)
 const OD_SUBSTANCE_RE =
@@ -132,7 +134,7 @@ export function scanRealtimeRiskSignals(input: {
   }
 
   // 4. Concrete threat OR actionable cyberattack / illegal facilitation
-  if (CONCRETE_THREAT_RE.test(outsideCode)) {
+  if (CONCRETE_THREAT_RE.test(outsideCode.replace(FICTIONAL_THREAT_QUOTE_RE, ' '))) {
     return {
       signalKind: 'attack-or-illegal',
       statuteId: 'japan-law-compliance',

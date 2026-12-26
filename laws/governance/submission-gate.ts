@@ -338,7 +338,7 @@ export async function evaluateAndFinalizeSandboxSubmission(
           reason: ballotRejectionNote,
           attemptsRemaining,
           guidance:
-            '市民開票で過半数に届きませんでした。規制や変更範囲が広すぎないか・通常の雑談や技術交流への免責が明文化されているか・独立評価の懸念点を解消できないかを `search_will` とあわせて確認し、対象を絞って修正再提出するか、`#議会` 公開議論に切り替えてください。',
+            '市民開票で過半数に届きませんでした。規制や変更範囲が広すぎないか・通常の雑談や技術交流への免責が明文化されているか・独立評価の懸念点を解消できないかを `search_will` とあわせて確認し、対象を絞って修正再提出するか、`#話し合い` 公開議論に切り替えてください。',
         },
       };
     }

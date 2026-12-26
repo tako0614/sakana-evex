@@ -15,7 +15,7 @@ import { runGovernancePlanner } from './planner.js';
  * ★ THE SINGLE LINEAR PERIODIC GOVERNANCE PIPELINE (`laws/governance/cycle.ts`) ★
  *
  * Step 1. Prepare   — Advance open windows, sync Layer 2 will index, compile remaining historical epochs + whitepaper.
- * Step 2. Plan      — Survey guild, chronicle, {C(u)}, `#議会` deliberations, and `#裁判所` rulings;
+ * Step 2. Plan      — Survey guild, chronicle, {C(u)}, `#話し合い` deliberations, and `#裁判所` rulings;
  *                     queue all needed code amendment packages into the crash-safe queue.
  * Step 3. Legislate — Drain queued amendment packages sequentially against `activeCommit`:
  *                     [3a] Sandbox code draft + verify -> [3b] Judicial Constitutional Review (違憲審査)

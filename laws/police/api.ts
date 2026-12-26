@@ -6,6 +6,7 @@ export interface PoliceRuleMatch {
   readonly severity: 'low' | 'medium' | 'high';
   readonly arrestRecommended?: boolean;
   readonly deleteMessageRecommended?: boolean;
+  readonly suppressCase?: boolean;
   readonly evidenceSummary: string;
 }
 
@@ -71,7 +72,7 @@ export interface PoliceLawApi {
     readonly messageId?: string | null;
     readonly severity: 'low' | 'medium' | 'high';
     readonly evidenceSummary: string;
-    readonly initialStatus?: 'awaiting_defense' | 'sanctioned' | 'acquitted';
+    readonly initialStatus?: 'awaiting_defense' | 'acquitted';
     readonly initialVerdictReason?: string;
     readonly arrested?: boolean;
     readonly arrestReason?: string | null;

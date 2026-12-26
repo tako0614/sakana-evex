@@ -516,9 +516,10 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
     assert.match(autoViewHtml, /公開発言から自動更新 ON/);
     assert.match(autoViewHtml, /Rustや型安全な技術雑談を好む傾向。/);
     assert.match(autoViewHtml, /name="autoUpdate" value="1" checked/);
-    assert.match(autoViewHtml, /name="action" value="save" class="btn">保存する<\/button>/);
-    assert.match(autoViewHtml, /name="action" value="lock" class="btn btn-secondary">手動固定にする<\/button>/);
-    assert.match(autoViewHtml, /name="action" value="auto" class="btn btn-secondary">発言から反映<\/button>/);
+    assert.match(autoViewHtml, /name="action" value="save" class="btn">変更を保存<\/button>/);
+    assert.match(autoViewHtml, /type="checkbox" name="autoUpdate" value="1" checked/);
+    assert.doesNotMatch(autoViewHtml, /value="lock"/, 'Unchecking auto update and saving is the single way to pin the text');
+    assert.match(autoViewHtml, /name="action" value="auto" class="btn btn-secondary">公開発言を今すぐ反映<\/button>/);
     assert.equal(autoViewHtml.includes('重み 0.5'), false, 'Web UI must not show unequal 0.5 weight');
     // Hybrid Auto+Manual workflow: citizen edits manually (autoUpdateEnabled stays true by default),
     // and refreshing merges recent public speech WHILE preserving the human-written base!
@@ -546,13 +547,14 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
       targetUserId: 'u-accused',
       severity: 'low',
       evidenceSummary: '外部招待リンク連続投稿の疑い',
+      arrested: true, arrestReason: '複数チャンネルへの連投が続いている',
     });
     const sanc = await policeApi.applySanction({
       guildId: GUILD_ID,
       caseId: kase.caseId,
       targetUserId: 'u-accused',
       kind: 'role',
-      sanctionTier: 'mute',
+      sanctionTier: 'arrest',
       durationMs: 10 * 60_000,
       reason: '仮制裁',
     });
@@ -571,8 +573,21 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
     });
     assert.ok(dmPromptPayload && typeof dmPromptPayload === 'object', 'DM defense must show 2-button confirmation guard before consuming 1-shot defense');
     assert.match(String(dmPromptPayload.content ?? ''), /提出確認/);
-    const confirmCustomId = dmPromptPayload.components?.[0]?.toJSON?.()?.components?.[0]?.custom_id ?? '';
-    assert.equal(confirmCustomId, `polity:police:dmconfirm:${kase.caseId}`);
+    const oldButton = dmPromptPayload.components[0].toJSON().components[0].custom_id;
+    await runtime.dispatchEvent({
+      type: 'directMessage', messageId: 'dm-2', userId: 'u-accused', username: 'accused',
+      content: '訂正した弁明です', createdAtMs: mockNow + 2000,
+      raw: { reply: async (payload) => { dmPromptPayload = payload; } },
+    });
+    const confirmCustomId = dmPromptPayload.components[0].toJSON().components[0].custom_id;
+    assert.match(confirmCustomId, /^polity:police:dmconfirm:/);
+    assert.notEqual(oldButton, confirmCustomId);
+    let staleReply;
+    await runtime.dispatchEvent({
+      type: 'interaction', kind: 'button', nameOrId: oldButton, userId: 'u-accused',
+      raw: { customId: oldButton, user: { id: 'u-accused' }, reply: async (p) => { staleReply = p; } },
+    });
+    assert.match(staleReply.content, /無効/);
     // Before clicking confirm, sanction is STILL active (accidental DMs never burn defense!)
     assert.equal(
       storage.polityDb.prepare(`SELECT status FROM law_sanctions WHERE sanction_id = ?`).get(sanc.sanctionId).status,
@@ -594,6 +609,7 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
     assert.match(dmVerdictText, /無罪判決|処分取消/);
     const sancRow = storage.polityDb.prepare(`SELECT status FROM law_sanctions WHERE sanction_id = ?`).get(sanc.sanctionId);
     assert.equal(sancRow.status, 'revoked');
+    assert.equal(storage.polityDb.prepare('SELECT defense_text FROM law_cases WHERE case_id = ?').get(kase.caseId).defense_text, '訂正した弁明です');
 
     // Expiry check (use a fresh open case; already-acquitted cases must refuse new sanctions)
     const kaseExp = await policeApi.fileCase({
@@ -602,13 +618,14 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
       targetUserId: 'u-exp',
       severity: 'low',
       evidenceSummary: '期限テスト用案件',
+      arrested: true, arrestReason: '連投が続いている',
     });
     const sancExp = await policeApi.applySanction({
       guildId: GUILD_ID,
       caseId: kaseExp.caseId,
       targetUserId: 'u-exp',
       kind: 'role',
-      roleId: 'role-muted',
+      sanctionTier: 'arrest',
       durationMs: 60_000,
       reason: '期限テスト',
     });

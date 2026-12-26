@@ -55,7 +55,7 @@ export function renderContextView(input: {
       <div class="wrap-writing">
         <div class="page-header">
           <h1>マイ方針</h1>
-          <p class="page-lead">このサーバーでの考えや好みを書いておくと、議会の採決に 1人1票 で反映されます。</p>
+          <p class="page-lead">このサーバーでの考えや好みを書いておくと、改正案への投票に 1人1票 で反映されます。</p>
         </div>
 
         <div class="surface auth-strip">
@@ -106,6 +106,14 @@ export function renderContextView(input: {
         ? '<span class="pill pill-accent">自動更新 ON</span>'
         : '<span class="pill pill-accent">公開発言から自動更新 ON</span>';
 
+  const statusText = !hasContent
+    ? '方針がないため棄権中です。文章を保存すると採決に参加します。'
+    : !isActiveVoter
+      ? '現在は休眠中です。公開発言または方針の保存で参加に戻ります。'
+      : !autoUpdateEnabled
+        ? '保存済みの方針で参加中です。文章は自動で変わりません。'
+        : '参加中です。公開発言をもとに方針を自動更新します。';
+
   const evalsHtml =
     input.myEvals.length > 0
       ? `<section class="block">
@@ -134,21 +142,25 @@ export function renderContextView(input: {
     <div class="wrap-writing">
       <div class="page-header">
         <h1>マイ方針</h1>
-        <p class="page-lead">このサーバーでの考えや好みを書いておくと、議会の採決に 1人1票 で反映されます。</p>
+        <p class="page-lead">このサーバーでの考えや好みを書いておくと、改正案への投票に 1人1票 で反映されます。</p>
       </div>
 
       ${errMsg ? `<div class="notice fail">${esc(errMsg)}</div>` : ''}
-      ${input.autoTriggered ? '<div class="notice ok" id="context-poll-status">発言から作成しています。まもなく自動で更新されます。</div>' : ''}
+      ${input.autoTriggered ? '<div class="notice ok" id="context-poll-status" role="status" aria-live="polite">発言から作成しています。反映されると画面が更新されます。</div>' : ''}
       ${input.saved ? '<div class="notice ok">保存しました。</div>' : ''}
       ${input.locked ? '<div class="notice ok">手動固定にしました。</div>' : ''}
       ${input.deleted ? '<div class="notice ok">空にして棄権にしました。</div>' : ''}
+
+      <section class="surface context-state" aria-label="現在の参加状態">
+        <div class="editor-status-row">${voterEligibilityHtml}${modeBadgeHtml}</div>
+        <p>${esc(statusText)}</p>
+        <details class="context-eligibility-help"><summary>投票対象の判定について</summary><p class="muted">直近30日の公開発言、または90日以内の保存がある方が投票対象です。方針を消去すると棄権になり、自動更新も停止します。</p></details>
+      </section>
 
       <form method="POST" action="${base}/context" class="surface editor-card" id="citizen-context-form" data-updated-at="${Number(input.row?.updated_at_ms ?? 0)}">
         <div class="editor-top">
           <div class="editor-status-row">
             <strong>${esc(input.session.name)}</strong>
-            ${voterEligibilityHtml}
-            ${modeBadgeHtml}
             <span id="unsaved-indicator" class="pill pill-warn hidden">未保存</span>
           </div>
           <div class="repo-meta">
@@ -172,27 +184,20 @@ export function renderContextView(input: {
           <input type="hidden" name="autoUpdatePresent" value="1">
           <label class="toggle-check">
             <input type="checkbox" name="autoUpdate" value="1"${autoUpdateEnabled ? ' checked' : ''}>
-            <span>普段の発言から自動で更新する</span>
+            <span>公開発言から自動更新する</span>
           </label>
         </div>
 
         <div class="editor-foot">
           <div class="editor-foot-main">
-            <button type="submit" name="action" value="save" class="btn">保存する</button>
-            ${
-              hasContent && autoUpdateEnabled
-                ? '<button type="submit" name="action" value="lock" class="btn btn-secondary">手動固定にする</button>'
-                : ''
-            }
-            <button type="submit" name="action" value="auto" class="btn btn-secondary">発言から反映</button>
+            <button type="submit" name="action" value="save" class="btn${hasContent ? '' : ' btn-secondary'}">変更を保存</button>
+            ${!hasContent ? '<button type="submit" name="action" value="auto" class="btn">発言から作成して自動更新を開始</button>' : ''}
+            ${hasContent && autoUpdateEnabled ? '<button type="submit" name="action" value="auto" class="btn btn-secondary">公開発言を今すぐ反映</button>' : ''}
           </div>
-          <button
-            type="submit"
-            name="action"
-            value="delete"
-            class="btn btn-ghost"
-            data-confirm="内容を消去して棄権にしますか？"
-          >消して棄権</button>
+          <details class="context-danger">
+            <summary>方針を消去する</summary>
+            <button type="submit" name="action" value="delete" class="btn btn-ghost" data-confirm="内容を消去して棄権にしますか？">消去して棄権</button>
+          </details>
         </div>
       </form>
 

@@ -29,7 +29,7 @@ export function renderPageShell(opts: PageShellOptions): string {
   const activeCount = opts.activeProposalCount ?? 0;
 
   const tabs: Array<{ id: ActiveTab; label: string; href: string; count?: number }> = [
-    { id: 'parliament', label: '議会', href: `${base}`, count: activeCount },
+    { id: 'parliament', label: '話し合い', href: `${base}`, count: activeCount },
     { id: 'rules', label: 'ルール', href: `${base}/rules` },
     { id: 'court', label: '裁判所', href: `${base}/court` },
     { id: 'context', label: 'マイ方針', href: `${base}/context` },
@@ -76,7 +76,7 @@ export function renderPageShell(opts: PageShellOptions): string {
   <title>${esc(opts.title)} — Sakana</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.ico">
   <script src="/assets/theme-init.js?v=2"></script>
-  <link rel="stylesheet" href="/assets/polity.css?v=17">
+  <link rel="stylesheet" href="/assets/polity.css?v=19">
 </head>
 <body data-guild-id="${esc(opts.guildId)}" data-logged-in="${opts.session ? '1' : '0'}">
   <header class="topbar">
@@ -120,7 +120,7 @@ export function renderPageShell(opts: PageShellOptions): string {
 
   <div id="polity-toast" class="toast hidden" role="status" aria-live="polite"></div>
 
-  <script src="/assets/polity.js?v=17" defer></script>
+  <script src="/assets/polity.js?v=18" defer></script>
 </body>
 </html>`;
 }

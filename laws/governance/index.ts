@@ -10,10 +10,9 @@ import {
   type ButtonInteraction,
   type ChatInputCommandInteraction,
   type ModalSubmitInteraction,
+  type StringSelectMenuInteraction,
 } from 'discord.js';
 import {
-  resolveCourtChannelId,
-  resolveParliamentChannelId,
   resolvePrimaryGuildId,
 } from '../../config.js';
 import { INITIAL_CONSTITUTION } from '../../constitution/charter.js';
@@ -21,10 +20,9 @@ import { OPEN_PROPOSAL_STATUSES_LIST } from '../../constitution/proposal-state.j
 import type { LawExecutionContext, LawModule, RuntimeEvent } from '../../constitution/types.js';
 import type { PolityStorage } from '../../host/physics/storage.js';
 import type { SignedHumanAction } from '../../host/physics/types.js';
-import type { DemocracyLawApi } from '../democracy/api.js';
 import { getReadyDiscordClient } from '../shared/discord.js';
-import { formatCaseStatusJa, formatJstShort, formatProposalStatusJa, formatRuleNameJa, formatTriggerLabelJa } from '../shared/polity-utils.js';
-import type { WebPortalSyncApi } from '../society/web-portal/api.js';
+import { formatCaseStatusJa, formatJstShort, formatRuleNameJa, formatTriggerLabelJa } from '../shared/polity-utils.js';
+import { handleProposalPanel, proposalListButton } from './proposal-panel.js';
 import type { GovernanceCycleRecord, GovernanceLawApi } from './api.js';
 import { advanceAllOpenProposals, advanceSingleProposal, observerRoleIdFor } from './brake.js';
 import { compileGovernanceChronicle, listChronicleDocs, upgradeLegacyChronicleArtifacts } from './chronicle.js';
@@ -43,7 +41,7 @@ import {
   rowToCycleRun,
   runPeriodicGovernanceCycle,
 } from './cycle.js';
-import { SERVER_RULE_GUIDE_ITEMS, syncRulesChannelGuide } from './rule-guide.js';
+import { buildRuleGuidePayload, ruleDetailsPanel, syncRulesChannelGuide } from './rule-guide.js';
 
 const rulesCommand = new SlashCommandBuilder()
   .setName('rules')
@@ -54,12 +52,12 @@ const rulesCommand = new SlashCommandBuilder()
 
 const governCommand = new SlashCommandBuilder()
   .setName('govern')
-  .setDescription('（管理者用）議会の確認・手動実行・処分ロールの解除')
+  .setDescription('（管理者用）ルールの見直し状況の確認・手動実行・処分ロールの解除')
   .setDefaultMemberPermissions(PermissionFlagsBits.ModerateMembers)
   .addSubcommand((sc) =>
     sc
       .setName('run')
-      .setDescription('議会の審議を今すぐ1回実行します')
+      .setDescription('ルールと機能を今すぐ見直します')
       .addStringOption((o) => o.setName('focus').setDescription('重点テーマ（任意）').setRequired(false)),
   )
   .addSubcommand((sc) => sc.setName('status').setDescription('次回の予定と直近の実行履歴を表示します'))
@@ -176,9 +174,9 @@ export function createGovernanceLaw(): LawModule<GovernanceLawApi> {
   return {
     manifest: {
       domain: 'governance',
-      title: '議会・ルール改正',
+      title: '話し合い・ルール改正',
       version: '4.1.0',
-      summary: '定期審議による調査・公開議論・法改正の起草・事前評価・採決と、#ルール / #議会 / #投票 / #記録 / #裁判所 の運用を担います。',
+      summary: '定期審議による調査・公開議論・法改正の起草・事前評価・採決と、#ルール / #話し合い / #投票 / #記録 / #裁判所 の運用を担います。',
       capabilities: [
         'discord.read',
         'discord.send',
@@ -215,68 +213,16 @@ export function createGovernanceLaw(): LawModule<GovernanceLawApi> {
             return;
           }
           const isPublic = interaction.options.getBoolean('public') === true;
-          const storage = getStorage();
-          const portal = ctx.services.get<WebPortalSyncApi>('society/web-portal');
-          const democracy = ctx.services.get<DemocracyLawApi>('democracy');
-          const openPlaceholders = OPEN_PROPOSAL_STATUSES_LIST.map(() => '?').join(',');
-          const openProps = storage.polityDb
-            .prepare(
-              `SELECT proposal_id, tier, title, status FROM proposals WHERE guild_id = ? AND LOWER(status) IN (${openPlaceholders}) ORDER BY created_at_ms DESC LIMIT 5`,
-            )
-            .all(interaction.guildId, ...OPEN_PROPOSAL_STATUSES_LIST) as Array<{
-              proposal_id: string;
-              tier: string;
-              title: string;
-              status: string;
-            }>;
-          const activeCitizenCount = democracy ? democracy.listActiveContexts(interaction.guildId, 2000).length : 0;
-          const courtCh = resolveCourtChannelId();
-          const parlCh = resolveParliamentChannelId();
-          const courtMention = courtCh ? `<#${courtCh}>` : '`#裁判所`';
-          const parlMention = parlCh ? `<#${parlCh}>` : '`#議会`';
-
-          const guideLines = SERVER_RULE_GUIDE_ITEMS.map((item) => `- **${item.title}**: ${item.lines.join(' ')}`);
-          const supportLines = [
-            '- 通報: チャンネルで `@通報`（返信なしでも直近の会話を確認します）',
-            `- 裁判・異議申し立て: ${courtMention}、Bot への DM、または Web 裁判所からいつでも提出できます`,
-          ];
-          const proposalLines =
-            openProps.length > 0
-              ? openProps.map((p) => `- **${p.title}**（${formatProposalStatusJa(p.status, p.tier)}）`)
-              : ['- 審議中の議案はありません'];
-          const contextGuideLines = [
-            `ルールへの要望は \`/mycontext\`（現在 ${activeCitizenCount} 人が設定中）と ${parlMention} に反映されます。`,
-          ];
-
+          const guide = buildRuleGuidePayload(interaction.guildId);
           const embed = new EmbedBuilder()
             .setColor('#111827')
             .setTitle('サーバールール')
-            .setDescription(guideLines.join('\n'))
-            .addFields(
-              { name: '通報と裁判', value: supportLines.join('\n') },
-              { name: `審議中の議案 (${openProps.length}件)`, value: proposalLines.join('\n') },
-              { name: 'マイ方針の編集', value: contextGuideLines.join('\n') },
-            );
-
-          const parlUrl = portal?.parliamentUrl(interaction.guildId);
-          const courtUrl = portal?.courtUrl(interaction.guildId);
-          const buttons: ButtonBuilder[] = [
-            new ButtonBuilder()
-              .setCustomId(`polity:context:btn:edit:${interaction.guildId}`)
-              .setLabel('マイ方針を編集')
-              .setStyle(ButtonStyle.Primary),
-            new ButtonBuilder()
-              .setCustomId(`polity:rules:guide:${interaction.guildId}`)
-              .setLabel('使いかた')
-              .setStyle(ButtonStyle.Secondary),
-          ];
-          if (parlUrl) buttons.push(new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('議会').setURL(parlUrl));
-          if (courtUrl) buttons.push(new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('裁判所').setURL(courtUrl));
-          const components = [new ActionRowBuilder<ButtonBuilder>().addComponents(...buttons)];
-
+            .setDescription(guide.description || '以下の各項目をご確認ください。')
+            .addFields({ name: 'マイ方針の編集', value: '考えを書いておくと、改正案への自動投票に反映されます。' });
           await interaction.reply({
-            embeds: [embed],
-            components,
+            embeds: [embed, ...guide.embeds],
+            components: [...guide.components],
+            allowedMentions: { parse: [] },
             ...(isPublic ? {} : { flags: MessageFlags.Ephemeral }),
           });
         },
@@ -374,13 +320,9 @@ export function createGovernanceLaw(): LawModule<GovernanceLawApi> {
               )?.c ?? 0,
             );
             const pendingCount = api.listPendingAmendments(interaction.guildId).length;
-            const portal = ctx.services.get<WebPortalSyncApi>('society/web-portal');
-            const parlUrl = portal?.parliamentUrl(interaction.guildId);
-            const courtUrl = portal?.courtUrl(interaction.guildId);
-
             const statusEmbed = new EmbedBuilder()
               .setColor(isGovernanceLoopBusy() ? '#3b82f6' : '#111827')
-              .setTitle('議会の審議状況')
+              .setTitle('ルールと機能の見直し状況')
               .addFields(
                 { name: '状態', value: isGovernanceLoopBusy() ? '実行中' : '待機中', inline: true },
                 { name: '審議中の議案 / キュー', value: `${openCount}件 / ${pendingCount}件`, inline: true },
@@ -401,16 +343,11 @@ export function createGovernanceLaw(): LawModule<GovernanceLawApi> {
                 },
               );
 
-            const components =
-              parlUrl && courtUrl
-                ? [
-                    new ActionRowBuilder<ButtonBuilder>().addComponents(
-                      new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('議会').setURL(parlUrl),
-                      new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('裁判所').setURL(courtUrl),
-                    ),
-                  ]
-                : undefined;
-            await interaction.reply({ embeds: [statusEmbed], ...(components ? { components } : {}), flags: MessageFlags.Ephemeral });
+            const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
+              proposalListButton(),
+              new ButtonBuilder().setCustomId(`polity:court:mycases:${interaction.guildId}`).setLabel('自分の案件').setStyle(ButtonStyle.Secondary),
+            );
+            await interaction.reply({ embeds: [statusEmbed], components: [row], flags: MessageFlags.Ephemeral });
             return;
           }
 
@@ -431,18 +368,10 @@ export function createGovernanceLaw(): LawModule<GovernanceLawApi> {
             return;
           }
           const focus = interaction.options.getString('focus')?.trim() || '手動実行：ルール・機能の見直し';
-          const portal = ctx.services.get<WebPortalSyncApi>('society/web-portal');
-          const parliamentUrl = portal?.parliamentUrl?.(interaction.guildId) ?? (portal?.rulesUrl(interaction.guildId) ? `${portal.rulesUrl(interaction.guildId)}/parliament` : null);
-          const startComponents = parliamentUrl
-            ? [
-                new ActionRowBuilder<ButtonBuilder>().addComponents(
-                  new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('議会を開く').setURL(parliamentUrl),
-                ),
-              ]
-            : undefined;
+          const startComponents = [new ActionRowBuilder<ButtonBuilder>().addComponents(proposalListButton())];
           await interaction.reply({
             content: '審議を開始しました。完了後にここへ通知します（進捗は `/govern status` でも確認できます）。',
-            ...(startComponents ? { components: startComponents } : {}),
+            components: startComponents,
             flags: MessageFlags.Ephemeral,
           });
           const targetGuildId = interaction.guildId;
@@ -457,7 +386,7 @@ export function createGovernanceLaw(): LawModule<GovernanceLawApi> {
               await interaction
                 .followUp({
                   content: `審議が${formatRunStatusJa(run.status)}しました（議案 ${run.initiatedProposalIds.length}件${pendingNote}）。\n${run.summary.slice(0, 600)}`,
-                  ...(startComponents ? { components: startComponents } : {}),
+                  components: startComponents,
                   flags: MessageFlags.Ephemeral,
                 })
                 .catch(() => {});
@@ -565,13 +494,28 @@ export function createGovernanceLaw(): LawModule<GovernanceLawApi> {
         }
         return;
       }
+      if (event.type === 'interaction' && event.kind === 'select') {
+        const menu = event.raw as StringSelectMenuInteraction;
+        if (menu && await handleProposalPanel(ctx, getStorage(), menu)) return;
+        if (menu?.guildId && menu.customId === `polity:rules:select:${menu.guildId}` && menu.isStringSelectMenu()) {
+          await menu.update(ruleDetailsPanel(menu.guildId, menu.values[0]));
+        }
+        return;
+      }
       if (event.type === 'interaction' && event.kind === 'button') {
         const btn = event.raw as ButtonInteraction | undefined;
         if (btn && typeof btn.isButton === 'function' && btn.isButton()) {
+          if (await handleProposalPanel(ctx, getStorage(), btn)) return;
+          if (btn.guildId && btn.customId === `polity:rules:details:${btn.guildId}`) {
+            await btn.reply({ ...ruleDetailsPanel(btn.guildId), flags: MessageFlags.Ephemeral });
+            return;
+          }
+          const rulePage = btn.customId.match(/^polity:rules:(scope|procedure):([^:]+):([^:]+)$/);
+          if (rulePage && btn.guildId && rulePage[2] === btn.guildId) {
+            await btn.update(ruleDetailsPanel(btn.guildId, rulePage[3], rulePage[1] === 'procedure'));
+            return;
+          }
           if (btn.guildId && btn.customId === `polity:rules:guide:${btn.guildId}`) {
-            const portal = ctx.services.get<WebPortalSyncApi>('society/web-portal');
-            const rulesUrl = portal?.rulesUrl(btn.guildId);
-            const ctxUrl = portal?.contextUrl(btn.guildId);
             const guideEmbed = new EmbedBuilder()
               .setColor('#111827')
               .setTitle('このサーバーの使いかた')
@@ -580,7 +524,7 @@ export function createGovernanceLaw(): LawModule<GovernanceLawApi> {
                   name: 'AI と話す・遊ぶ',
                   value: [
                     '- Bot にメンションまたは返信すると質問や雑談に答えます',
-                    '- `/model` で応答モデルを切替、`/as` で口調指定、`/mimic` で1発言生成',
+                    '- `/as` で口調を指定できます',
                     '- 自分の口調を真似されたくないときは `/mimic-optout` で外せます',
                   ].join('\n'),
                 },
@@ -595,18 +539,17 @@ export function createGovernanceLaw(): LawModule<GovernanceLawApi> {
                   name: 'ルール改正・通報・裁判',
                   value: [
                     '- `/mycontext` でマイ方針を書くとルール改正の採決に1人1票で反映されます',
-                    '- 明らかな違反はチャンネルで `@通報`、弁明や異議・違憲審査は `#裁判所` か Bot DM・`/appeal` から送れます',
+                    '- `@通報` と送ると直近の会話を確認します。非公開で通報するには投稿の「アプリ」→「このメッセージを通報」を選びます。',
+                    '- 弁明と異議は「自分の案件」、違憲審査は `#裁判所` から提出できます',
                   ].join('\n'),
                 },
               );
-            const rowButtons: ButtonBuilder[] = [
-              new ButtonBuilder()
-                .setCustomId(`polity:context:btn:edit:${btn.guildId}`)
-                .setLabel('マイ方針を編集')
-                .setStyle(ButtonStyle.Primary),
+            const rowButtons = [
+              new ButtonBuilder().setCustomId(`polity:rules:details:${btn.guildId}`).setLabel('判断基準を確認').setStyle(ButtonStyle.Secondary),
+              new ButtonBuilder().setCustomId(`polity:context:btn:panel:${btn.guildId}`).setLabel('マイ方針').setStyle(ButtonStyle.Secondary),
+              new ButtonBuilder().setCustomId(`polity:court:mycases:${btn.guildId}`).setLabel('自分の案件').setStyle(ButtonStyle.Secondary),
+              proposalListButton(),
             ];
-            if (rulesUrl) rowButtons.push(new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('Web ルール').setURL(rulesUrl));
-            if (ctxUrl) rowButtons.push(new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('Web マイ方針').setURL(ctxUrl));
             await btn
               .reply({
                 embeds: [guideEmbed],

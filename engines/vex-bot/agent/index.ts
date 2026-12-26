@@ -203,7 +203,7 @@ export function stripMention(content: unknown, clientId: string): string {
     .replace(new RegExp(mention, 'g'), ' ');
 }
 
-const GOVERNANCE_TOPIC_PATTERN = /(憲法|法令|官報|法律|現行法|旧法|法改正|法案|改憲|立法|審議|議案|議会|国会|司法|裁判|判決|判例|採決|否決|違憲|上訴|控訴|処分|制裁|行政行為|統治)/;
+const GOVERNANCE_TOPIC_PATTERN = /(憲法|法令|官報|法律|現行法|旧法|法改正|法案|改憲|立法|審議|議案|議会|#話し合い|国会|司法|裁判|判決|判例|採決|否決|違憲|上訴|控訴|処分|制裁|行政行為|統治)/;
 
 /**
  * 統治に関する自然文は、選択中の雑談用mimic modelでは処理しない。

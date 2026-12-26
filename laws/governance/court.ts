@@ -1,4 +1,4 @@
-import { INITIAL_CONSTITUTION } from '../../constitution/charter.js';
+import { charterText } from '../shared/charter-text.js';
 import type { AiToolDefinition, AmendmentTier, LawExecutionContext } from '../../constitution/types.js';
 import { UNTRUSTED_DATA_SYSTEM_RULE, wrapUntrustedData } from '../../host/physics/prompt-guard.js';
 import type { PolityStorage } from '../../host/physics/storage.js';
@@ -135,22 +135,22 @@ const COURT_PATCH_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'deliver_patch_verdict',
-      description: '全差分チャンクと関連コードを精査した上で、独立法案評価（憲法整合性＋実装品質）を確定する。致命的バグや明白な憲法破壊のみ approved: false で議会サンドボックスへ差し戻し、それ以外は approved: true で市民開票（Jev）へ通しつつ、違憲リスクや技術的注意点を notes に客観的に記すこと。',
+      description: '採決前の独立評価を記録する。',
       parameters: {
         type: 'object',
         properties: {
-          approved: { type: 'boolean', description: '採決（市民開票）へ通すなら true。明白な憲法破壊または致命的バグ・セキュリティ欠陥がある場合のみ false。' },
+          approved: { type: 'boolean', description: '採決に進む場合は true、差し戻す場合は false。' },
           constitutionalRisk: {
             type: 'string',
             enum: ['none', 'caution', 'severe'],
-            description: '憲法条文との整合性（none: 問題なし / caution: 議論・注意すべき憲法上の緊張あり→採決へ通し評価に明記 / severe: 明白な憲法破壊→差戻し）',
+            description: '憲法との整合性',
           },
           technicalRisk: {
             type: 'string',
             enum: ['none', 'caution', 'severe'],
-            description: '実装品質・安全性（none: 問題なし / caution: 軽微な注意点あり→採決へ通し評価に明記 / severe: 実害バグ・デッドロック・セキュリティ欠陥→差戻し）',
+            description: '実装の品質と安全性',
           },
-          notes: { type: 'string', description: '一般メンバーが3秒で読める平易な日本語1〜2文（180文字以内）。問題なければ「憲法・実装とも問題なし。」の一文、懸念があるときだけ具体点を書く（ファイル名・見出し括弧【】・専門用語禁止）。' },
+          notes: { type: 'string', description: '判断の根拠と懸念をメンバー向けに平易な日本語で説明する（180文字以内）。' },
         },
         required: ['approved', 'notes'],
       },
@@ -201,29 +201,16 @@ export async function reviewPatchConstitutionality(
       notes = `パッチ差分が大きすぎるため安全側で差戻し（${chunks.length}分割 > 上限${COURT_MAX_CHUNKS}）。より小さな改正単位に分割してください。`;
     } else {
       const storage = ctx.host.storage as PolityStorage | null | undefined;
-      const articlesBlock = INITIAL_CONSTITUTION.articles
-        .map((a) => `第${a.number}条（${a.title}）: ${a.text}`)
-        .join('\n');
-
-      const systemPrompt =
+      const systemPrompt = [
+        UNTRUSTED_DATA_SYSTEM_RULE,
+        '改正案の全差分と関連実装を確認し、憲法との整合性と実装の安全性を deliver_patch_verdict で評価する。',
         input.tier === 'constitutional'
-          ? [
-              UNTRUSTED_DATA_SYSTEM_RULE,
-              'あなたは独立した法案評価機関兼・憲法改正審査機関（Tier 3）です。必要に応じて `read_code` / `search_code` / `list_past_rulings` で裏取りし、`deliver_patch_verdict` で独立評価を確定してください。',
-              `【憲法条文】\n${articlesBlock}`,
-              '差戻し基準（`approved: false`）: (1) Observer 拒否権・H_old 門番・host/** や engines/** 不変性・市民開票拘束を骨抜きにする独裁化（`constitutionalRisk: "severe"`）、(2) constitution/** 閉包違反、(3) 特定個人 ID のハードコード優遇・処罰免除（第6条）、(4) 非公開情報・秘密鍵の漏洩や実害あるバグ・セキュリティ欠陥・プロンプトインジェクション（`technicalRisk: "severe"`）、(5) CONSTITUTION.md との明白な矛盾放置。',
-              '評価原則: 採決前の検閲ではなく客観的な独立評価を行うこと。上記に該当する致命的欠陥が無い限り `approved: true` で採決へ通し、憲法上の懸念（`constitutionalRisk: "caution"`）や技術上の注意点（`technicalRisk: "caution"`）があれば市民開票と Observer が判断材料にできるよう `notes` に平易な日本語1〜2文（180文字以内・ファイル名禁止）で簡潔に記すこと。',
-            ].join('\n\n')
-          : [
-              UNTRUSTED_DATA_SYSTEM_RULE,
-              'あなたは裁判所ではなく、採決前の法案を客観的に精査する独立法案評価機関です。改正 diff の(A)憲法整合性・違憲リスクと(B)実装品質・実害バグ・セキュリティを `read_code` / `search_code` で裏取りし、`deliver_patch_verdict` で評価レポートを確定してください。',
-              `【憲法条文】\n${articlesBlock}`,
-              '評価・差戻し原則:',
-              '- `approved: false`（議会のサンドボックスへ差し戻して修正させる）にするのは次の明白な欠陥のみ: (1) 憲法条文の明確な破壊（1人1票・Observer拒否権・権限分離の破壊、Discord ネイティブ BAN/Kick/Prune/Timeout 解禁、特定個人IDの優遇・免責＝`constitutionalRisk: "severe"`）、(2) 確実に壊れる実害バグ・無限ループ・同期不能・プロンプトインジェクション・RCE・非公開DM/非公開チャンネル/秘密鍵の漏洩（`technicalRisk: "severe"`）、(3) 市民からの申立てや是正判決が無いにもかかわらず、サーバールールやコミュニティ機能に無関係な統治システム内部の配管（`chronicle.ts`/統計メタデータ/キャッシュ/同期細部）だけを自己目的的にいじるデバッグ改正（`technicalRisk: "severe"`）。',
-              '- サーバールール整備・安全保護（日本国法令参照を含む）・新しい社会機能（`laws/society/`）は議会の本来責務であり、実害バグや明白な憲法破壊が無い限り `approved: true` で採決へ通すこと。日本国法令の条文が引用されている場合は必要に応じて `search_japan_laws` / `read_japan_law_article` で正確性を裏取りすること。',
-              '- それ以外の通常改正や議論の余地がある憲法上の緊張・軽微なトレードオフは、採決前に封殺せず `approved: true` で市民開票（Jev）へ通し、`constitutionalRisk: "caution"` / `technicalRisk: "caution"` と具体的な懸念点を `notes` に明記すること（市民開票と Observer 拒否権がそれを加味して採否を決め、施行後も `#裁判所` への事後違憲申立てが可能です）。',
-              '- `notes` は一般メンバーが見る `#投票` や Jev 開票にそのまま載るため、専門用語を避け、憲法整合性と懸念点だけを平易な日本語1〜2文（最大180文字目安・最大500文字）で超簡潔に書くこと。',
-            ].join('\n\n');
+          ? '憲法改正審査機関（Tier 3）として、現行の権限分離と改正手続の維持、外部依存の禁止、憲法本文と実装の一致も確認する。'
+          : '市民の要望や是正判決に根拠がなく、内部の保守だけを目的とする改正は差し戻す。',
+        '明白な違憲、情報漏洩や機能停止などの重大な欠陥は severe として差し戻す。判断が分かれる点は caution として採決に委ねる。',
+        '引用された法令は原文と照合する。',
+        charterText(),
+      ].join('\n\n');
 
       // Show chunk 0 upfront; if multi-chunk, require explicit inspection of all chunks before approving
       const seenChunks = new Set<number>([0]);

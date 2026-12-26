@@ -375,7 +375,7 @@ function buildGovernanceAndJudicialBrief(
     if (props.length > 0) {
       sections.push(
         [
-          `### 議会・法改正の推移（直近 ${props.length} 件）`,
+          `### ルール変更の記録（直近 ${props.length} 件）`,
           ...props.map((p) => {
             const sc = safeJsonParse<{ approvalRatePct?: number; supportCount?: number; opposeCount?: number }>(
               String(p.social_score_json || '{}'),
@@ -403,7 +403,7 @@ function buildGovernanceAndJudicialBrief(
         `### 市民からの違憲審査申立て（${petitions.length} 件）`,
         ...petitions.map(
           (p) =>
-            `- **${p.subject}** → 判決: ${p.tagName}${p.remediationPending ? '（議会で是正待ち）' : ''} — ${p.rulingSummary.slice(0, 120)}`,
+            `- **${p.subject}** → 判決: ${p.tagName}${p.remediationPending ? '（修正待ち）' : ''} — ${p.rulingSummary.slice(0, 120)}`,
         ),
       ].join('\n'),
     );
@@ -668,7 +668,7 @@ export async function compileGovernanceChronicle(
         maxToolOutputChars: 8000,
         systemPrompt: [
           UNTRUSTED_DATA_SYSTEM_RULE,
-          'あなたは Sakana コミュニティの空気と動きを短く正確に伝える編集者です。初めて訪れた人や議会が、このサーバーの雰囲気・話題・メンバーの傾向・ルール運用の実態を素早くつかめる日本語 Markdown の「現況白書」を書いてください。',
+          'あなたは Sakana コミュニティの空気と動きを短く正確に伝える編集者です。初めて訪れた人やルールを見直す人が、このサーバーの雰囲気・話題・メンバーの傾向・ルール運用の実態を素早くつかめる日本語 Markdown の「現況白書」を書いてください。',
           '調査の進め方: 初期データに加えて気になるチャンネル・話題・時代史・マイ方針があれば、`read_channel_messages` / `search_archive` / `browse_will_tree` / `search_will` / `read_epoch` で一次データを裏取りしてから `publish_whitepaper` を呼ぶこと。',
           '',
           '【whitepaperMd の書き方】',
@@ -677,7 +677,7 @@ export async function compileGovernanceChronicle(
           '  - `## いまの雰囲気とよく動くチャンネル`（規模感と `#チャンネル名` ごとの役割・ノリ）',
           '  - `## 最近の話題とこれまでの流れ`（時代史から現在までの具体的なカルチャー・技術・創作・雑談）',
           '  - `## メンバーの傾向と分かれやすい論点`（1人1票のマイ方針から見える共通点・好まれる自由・嫌われる振る舞い・意見が割れる点）',
-          '  - `## ルール・議会・裁判の動き`（成立・否決された改正、ルール運用や申立ての実態）',
+          '  - `## ルール・話し合い・裁判の動き`（成立・否決された改正、ルール運用や申立ての実態）',
           '  - `## これから話題になりそうな点`（一次データから見える具体的な論点）',
           '',
           '【dossiers の書き方】',
@@ -689,7 +689,7 @@ export async function compileGovernanceChronicle(
         ].join('\n'),
         userPrompt: [
           `【サーバー活動アトラス・統計】\n${atlasSummary}`,
-          `【議会・Git・裁判・警察の実績】\n${govBrief}`,
+          `【話し合い・Git・裁判・警察の実績】\n${govBrief}`,
           `【既存トピック資料スラッグ】${existingSlugsSummary || '（なし）'}`,
           `【時代史 (${epochDocs.length}区分・抜粋、全文は read_epoch で参照可)】\n${epochDocs.map((d) => `### ${d.title}\n${d.contentMd.slice(0, 800)}`).join('\n\n') || '（なし）'}`,
           `【市民コンテキスト民意 (${activeSlots.length || willRoot?.totalCitizens || 0}名)】\n${wrappedWill.block}`,

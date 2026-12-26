@@ -338,6 +338,7 @@ const MAX_WINDOW_MS = Math.max(
 export class PoliceRuleEngine {
   private readonly userWindows = new Map<string, SlidingEntry[]>();
   private readonly userCooldowns = new Map<string, number>();
+  private readonly ongoingHazards = new Map<string, { untilMs: number; messageIds: Set<string> }>();
   private lastPruneMs = 0;
 
   private pruneExpired(nowMs: number): void {
@@ -355,6 +356,9 @@ export class PoliceRuleEngine {
     }
     for (const [k, until] of this.userCooldowns.entries()) {
       if (nowMs >= until) this.userCooldowns.delete(k);
+    }
+    for (const [k, state] of this.ongoingHazards.entries()) {
+      if (nowMs >= state.untilMs) this.ongoingHazards.delete(k);
     }
     if (this.userWindows.size > 2_000) {
       for (const k of this.userWindows.keys()) {
@@ -374,11 +378,43 @@ export class PoliceRuleEngine {
     this.pruneExpired(input.nowMs);
     const key = `${input.guildId}:${input.authorId}`;
     const cooldownUntil = this.userCooldowns.get(key) ?? 0;
-    if (input.nowMs < cooldownUntil) return null;
+    const coolingDown = input.nowMs < cooldownUntil;
 
     const { cleaned } = stripInvisibleAndBidi(input.content);
     const normalized = cleaned.trim().toLowerCase().replace(/\s+/g, ' ');
     if (!normalized) return null;
+
+    // A single harmful post can be removed without detaining the author.
+    // Keep removing repeats while case creation is throttled. Never keep the URL itself.
+    const strippedOutsideCode = stripCodeSpans(cleaned);
+    const phishing = detectHighConfidencePhishing(strippedOutsideCode);
+    const exempt = FLOOD_EXEMPT_CHANNEL_IDS.includes(input.channelId);
+    const hazard = phishing.matched ? phishing : exempt ? null : detectChatObliteration(strippedOutsideCode);
+    if (hazard?.matched) {
+      const ruleId = phishing.matched ? 'police/phishing-scam-link' : 'police/chat-obliteration-flood';
+      const marker = `${key}:${ruleId}`;
+      const previous = this.ongoingHazards.get(marker);
+      const duplicate = Boolean(previous && previous.untilMs > input.nowMs && previous.messageIds.has(input.messageId));
+      const repeated = Boolean(input.messageId && previous && previous.untilMs > input.nowMs && previous.messageIds.size > 0 && !duplicate);
+      const seen = previous && previous.untilMs > input.nowMs ? previous.messageIds : new Set<string>();
+      if (input.messageId) {
+        seen.add(input.messageId);
+        while (seen.size > 20) seen.delete(seen.values().next().value!);
+      }
+      if (!previous && this.ongoingHazards.size >= 2000) this.ongoingHazards.delete(this.ongoingHazards.keys().next().value!);
+      this.ongoingHazards.set(marker, { untilMs: input.nowMs + POLICE_THRESHOLDS.crossChannelWindowMs, messageIds: seen });
+      if (!coolingDown) this.userCooldowns.set(key, input.nowMs + POLICE_THRESHOLDS.perUserCooldownMs);
+      return {
+        ruleId,
+        statuteId: phishing.matched ? 'japan-law-compliance' : 'anti-spam-harassment',
+        severity: phishing.matched ? 'high' : 'medium',
+        arrestRecommended: repeated,
+        deleteMessageRecommended: true,
+        suppressCase: duplicate || coolingDown,
+        evidenceSummary: repeated ? `同じ種類の投稿が続いています。${hazard.reason}` : hazard.reason,
+      };
+    }
+    if (coolingDown) return null;
 
     // 1. Explicit banned words (when enacted into BANNED_WORDS via law amendment; invisible chars stripped)
     for (const word of BANNED_WORDS) {
@@ -396,39 +432,7 @@ export class PoliceRuleEngine {
       }
     }
 
-    const strippedOutsideCode = stripCodeSpans(cleaned);
-
-    // 2. High-confidence phishing / credential-theft domains & Nitro/Steam scam lures (NEVER exempt by channel)
-    const phishing = detectHighConfidencePhishing(strippedOutsideCode);
-    if (phishing.matched) {
-      this.userCooldowns.set(key, input.nowMs + POLICE_THRESHOLDS.perUserCooldownMs);
-      return {
-        ruleId: 'police/phishing-scam-link',
-        statuteId: 'japan-law-compliance',
-        severity: 'high',
-        arrestRecommended: true,
-        deleteMessageRecommended: true,
-        evidenceSummary: phishing.reason,
-      };
-    }
-
-    if (FLOOD_EXEMPT_CHANNEL_IDS.includes(input.channelId)) {
-      return null;
-    }
-
-    // 3. Chat-obliteration flood (blank lines / Zalgo / massive single-character wall outside code blocks)
-    const oblit = detectChatObliteration(strippedOutsideCode);
-    if (oblit.matched) {
-      this.userCooldowns.set(key, input.nowMs + POLICE_THRESHOLDS.perUserCooldownMs);
-      return {
-        ruleId: 'police/chat-obliteration-flood',
-        statuteId: 'anti-spam-harassment',
-        severity: 'medium',
-        arrestRecommended: true,
-        deleteMessageRecommended: true,
-        evidenceSummary: oblit.reason,
-      };
-    }
+    if (exempt) return null;
 
     // 4. Sliding-window tracking: flood, duplicate, cross-channel broadcast, mass-mention, invite spam
     const hasMassPing = strippedOutsideCode.includes('@everyone') || strippedOutsideCode.includes('@here');
@@ -482,7 +486,7 @@ export class PoliceRuleEngine {
         ruleId: 'police/mass-mention-abuse',
         statuteId: 'anti-spam-harassment',
         severity: 'high',
-        arrestRecommended: true,
+        arrestRecommended: totalMentionsInWindow > mentionCount,
         deleteMessageRecommended: true,
         evidenceSummary: `大量の個人・ロールメンション爆撃を検知（${Math.max(mentionCount, totalMentionsInWindow)}件）。`,
       };
@@ -537,7 +541,7 @@ export class PoliceRuleEngine {
           ruleId: 'police/invite-spam',
           statuteId: 'anti-spam-harassment',
           severity: 'medium',
-          arrestRecommended: true,
+          arrestRecommended: totalInvites > inviteCount,
           deleteMessageRecommended: true,
           evidenceSummary: `専用チャンネル外での外部招待リンク連続投稿を検知（${totalInvites}件・${inviteChannels.size}チャンネル/${POLICE_THRESHOLDS.inviteSpamWindowMs / 1000}秒）。`,
         };
@@ -577,6 +581,7 @@ export class PoliceRuleEngine {
   reset(): void {
     this.userWindows.clear();
     this.userCooldowns.clear();
+    this.ongoingHazards.clear();
     this.lastPruneMs = 0;
   }
 
